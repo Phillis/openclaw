@@ -60,6 +60,11 @@ import {
 } from "./diagnostic-run-activity-state.js";
 
 export {
+  pruneIdleSessionActivity,
+  sessionActivityIndexSizes,
+} from "./diagnostic-run-activity-state.js";
+
+export {
   beginDiagnosticBackendActivity,
   beginDiagnosticRetryWait,
 } from "./diagnostic-owned-activity.js";
