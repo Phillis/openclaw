@@ -158,4 +158,57 @@ describe("RC220 session activity index bounds", () => {
     expect(pruneIdleSessionActivity(now)).toBeGreaterThan(0);
     expect(pruneIdleSessionActivity(now)).toBe(0);
   });
+
+  it("the hard-cap backstop drops ALL THREE indexes, not just byRef", () => {
+    /*
+     * The TTL pass is the primary bound, so the cap path only runs under
+     * pathological churn — which is exactly why the leak hid: the first
+     * implementation of this backstop deleted only `activityByRef`, leaving
+     * the evicted activity reachable through `activityByRunId` and
+     * `activeDiagnosticOwners`. The very maps this function exists to bound
+     * kept growing in the one scenario it was written for.
+     *
+     * Keep everything RECENT (so the TTL pass evicts nothing) and push the
+     * count past the cap, then assert every index shrank together.
+     */
+    const now = Date.now();
+    const activities: unknown[] = [];
+    for (let index = 0; index < 2_100; index += 1) {
+      const activity = freshActivity({
+        sessionKey: `agent:test:rc220-cap-${index}`,
+        lastProgressAt: now - index, // all within TTL, newest first
+      }) as never;
+      registerSessionActivityRefs(activity, {
+        sessionKey: `agent:test:rc220-cap-${index}`,
+        runId: `run-rc220-cap-${index}`,
+      });
+      const generation = { index };
+      activeDiagnosticOwners.set(
+        generation as never,
+        {
+          activity,
+          owner: { kind: "embedded" },
+        } as never,
+      );
+      activities.push(generation);
+    }
+    const before = sessionActivityIndexSizes();
+    expect(before.byRef).toBeGreaterThan(2_000);
+    expect(before.byRunId).toBeGreaterThan(2_000);
+
+    const removed = pruneIdleSessionActivity(now);
+
+    const after = sessionActivityIndexSizes();
+    expect(removed).toBeGreaterThan(0);
+    // byRef is capped...
+    expect(after.byRef).toBeLessThanOrEqual(before.byRef - removed);
+    // ...and so are the other two indexes, by the SAME evictions.
+    expect(after.byRunId).toBeLessThan(before.byRunId);
+    expect(activeDiagnosticOwners.size).toBeLessThan(activities.length);
+    /*
+     * The strongest form: the run index and owner registry must account for
+     * exactly the survivors, so nothing evicted from byRef is still reachable.
+     */
+    expect(after.byRunId).toBe(after.byRef);
+  });
 });

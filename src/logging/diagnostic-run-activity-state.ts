@@ -293,12 +293,36 @@ export function pruneIdleSessionActivity(now = Date.now()): number {
           activity.activeCoreModelCalls.size === 0,
       )
       .toSorted((a, b) => a[1].lastProgressAt - b[1].lastProgressAt);
-    for (const [ref] of ordered) {
+    /*
+     * Every eviction must drop the activity from ALL THREE indexes, exactly
+     * like the TTL pass above. A previous version of this backstop deleted
+     * only `activityByRef`, which left the evicted object reachable through
+     * `activityByRunId` and `activeDiagnosticOwners` — so the very maps this
+     * function exists to bound kept growing under pathological churn. Capped
+     * evictions are rare (the TTL pass is the primary bound), which is why it
+     * hid: the leak only manifests in exactly the scenario the backstop was
+     * written for.
+     */
+    const cappedOut = new Set<SessionActivity>();
+    for (const [ref, activity] of ordered) {
       if (activityByRef.size <= SESSION_ACTIVITY_MAX_ENTRIES) {
         break;
       }
       activityByRef.delete(ref);
+      cappedOut.add(activity);
       removed += 1;
+    }
+    if (cappedOut.size > 0) {
+      for (const [runId, activity] of activityByRunId) {
+        if (cappedOut.has(activity)) {
+          activityByRunId.delete(runId);
+        }
+      }
+      for (const [generation, registration] of activeDiagnosticOwners) {
+        if (cappedOut.has(registration.activity)) {
+          activeDiagnosticOwners.delete(generation);
+        }
+      }
     }
   }
   return removed;
