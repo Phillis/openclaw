@@ -43,6 +43,7 @@ function createController(
   fallbackConfigured = false,
   abortSignal?: AbortSignal,
   onRetryWait?: ControllerInput["runInput"]["runParams"]["onRetryWait"],
+  config?: ControllerInput["runInput"]["runParams"]["config"],
 ) {
   return createEmbeddedRunFailoverRetryController({
     runInput: {
@@ -50,6 +51,7 @@ function createController(
         runId: "run:failover-retry-controller-test",
         abortSignal,
         onRetryWait,
+        config,
       } as ControllerInput["runInput"]["runParams"],
       globalLane: "test",
       agentDir: "/tmp/openclaw-failover-retry-controller-test",
@@ -486,6 +488,95 @@ describe("createEmbeddedRunFailoverRetryController", () => {
     expect(controller.transientRetryCount).toBe(budget);
     expect(onRetry).toHaveBeenCalledTimes(budget);
     expect(mocks.sleepWithAbort).toHaveBeenCalledTimes(budget);
+  });
+
+  it.each([
+    ["server_error", 8],
+    ["timeout", 8],
+    ["rate_limit", 9],
+  ] as const)(
+    "keeps the built-in %s budget when no operator ceiling is configured (%i retries)",
+    async (reason, expectedBudget) => {
+      const controller = createController(vi.fn(async () => false));
+      const onRetry = vi.fn();
+      for (let retry = 0; retry < expectedBudget; retry++) {
+        await expect(controller.maybeRetryTransient({ reason, onRetry })).resolves.toBe(true);
+        expect(onRetry).toHaveBeenLastCalledWith(
+          expect.objectContaining({ maxRetries: expectedBudget }),
+        );
+      }
+      await expect(controller.maybeRetryTransient({ reason, onRetry })).resolves.toBe(false);
+      expect(controller.transientRetryCount).toBe(expectedBudget);
+      expect(onRetry).toHaveBeenCalledTimes(expectedBudget);
+      expect(mocks.sleepWithAbort).toHaveBeenCalledTimes(expectedBudget);
+      // The visible retry line keeps the historical budget so operators can compare runs.
+      expect(mocks.warn.mock.calls.at(-1)?.[0]).toContain(
+        `transient same-model retry ${expectedBudget}/${expectedBudget} for openai/gpt-5.6-luna reason=${reason}`,
+      );
+    },
+  );
+
+  it.each([["server_error"], ["timeout"], ["overloaded"], ["rate_limit"]] as const)(
+    "caps same-model %s retries at the operator ceiling and fails over after exactly two",
+    async (reason) => {
+      const controller = createController(
+        vi.fn(async () => false),
+        true,
+        undefined,
+        undefined,
+        {
+          agents: { defaults: { embeddedAgent: { sameModelRetryBudget: 2 } } },
+        },
+      );
+      const onRetry = vi.fn();
+      for (let retry = 0; retry < 2; retry++) {
+        await expect(controller.maybeRetryTransient({ reason, onRetry })).resolves.toBe(true);
+        expect(onRetry).toHaveBeenLastCalledWith(expect.objectContaining({ maxRetries: 2 }));
+        expect(mocks.warn.mock.calls.at(-1)?.[0]).toContain(
+          `transient same-model retry ${retry + 1}/2 for openai/gpt-5.6-luna reason=${reason}`,
+        );
+      }
+      // Budget exhaustion declines the third attempt, which is what hands the turn to failover.
+      await expect(controller.maybeRetryTransient({ reason, onRetry })).resolves.toBe(false);
+      expect(controller.transientRetryCount).toBe(2);
+      expect(onRetry).toHaveBeenCalledTimes(2);
+      expect(mocks.sleepWithAbort).toHaveBeenCalledTimes(2);
+    },
+  );
+
+  it("never raises the saved session budget from a larger operator ceiling", async () => {
+    const controller = createController(
+      vi.fn(async () => false),
+      false,
+      undefined,
+      undefined,
+      {
+        agents: { defaults: { embeddedAgent: { sameModelRetryBudget: 9 } } },
+      },
+    );
+    controller.observeAttempt({ providerRetryMaxRetries: 1 });
+    await expect(controller.maybeRetryTransient({ reason: "timeout" })).resolves.toBe(true);
+    await expect(controller.maybeRetryTransient({ reason: "timeout" })).resolves.toBe(false);
+    expect(controller.transientRetryCount).toBe(1);
+  });
+
+  it("sends the first transient failure straight to failover when the ceiling is zero", async () => {
+    const controller = createController(
+      vi.fn(async () => false),
+      true,
+      undefined,
+      undefined,
+      {
+        agents: { defaults: { embeddedAgent: { sameModelRetryBudget: 0 } } },
+      },
+    );
+    const onRetry = vi.fn();
+    await expect(controller.maybeRetryTransient({ reason: "timeout", onRetry })).resolves.toBe(
+      false,
+    );
+    expect(controller.transientRetryCount).toBe(0);
+    expect(onRetry).not.toHaveBeenCalled();
+    expect(mocks.sleepWithAbort).not.toHaveBeenCalled();
   });
 
   it("reports the scheduled recovery before waiting for backoff", async () => {

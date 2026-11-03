@@ -353,6 +353,8 @@ The failover controller owns OpenClaw's transient recovery budget. Rate limits r
 
 The embedded runtime's existing session setting `retry.provider.maxRetries` overrides its recovery retry budget. `0` disables retries, and rate limits remain capped at 10 total attempts. It is not an `openclaw.json` key and does not change a native harness's internal request retries. Native harnesses may finish their own request retries before OpenClaw starts continuation recovery. The reply runner does not add another whole-turn replay loop. See [Retry policy](/concepts/retry) for pacing and exclusions.
 
+Each same-model retry re-sends the whole prepared context, so `agents.defaults.embeddedAgent.sameModelRetryBudget` sets an operator ceiling on how many are spent before the turn moves to auth-profile rotation or model fallback. Unset keeps the built-in budget: eight transient retries, nine rate-limit attempts. A tightened value such as `2` fails over after exactly two same-model re-sends; `0` fails over on the first transient failure. The ceiling only lowers the configured budget, and it does not change retry delays, the 90-second outage window, or failover ordering.
+
 While waiting, the Control UI shows one transient **Retrying… n/10** indicator for rate limits. Retried failures do not become persisted assistant messages. Terminal failure retains one error. History hides recovered empty or reasoning-only errors without rewriting stored transcripts.
 
 Visible failure messages preserve the provider's HTTP status independently of retry classification. A provider HTTP 500 remains a server error in the final reply, and recovery classifies it as `server_error` rather than grouping it with timeout-shaped failures. Raw provider response details stay out of that reply.

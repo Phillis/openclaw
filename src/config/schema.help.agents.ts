@@ -76,6 +76,8 @@ export const AGENT_FIELD_HELP: Record<string, string> = {
     "Provider/model target used for automatic cyber-policy escalation.",
   "agents.defaults.embeddedAgent.cyberFailover.cooloffMs":
     "How long an unavailable escalation target is skipped for the current session.",
+  "agents.defaults.embeddedAgent.sameModelRetryBudget":
+    "Same-model transient retries allowed before auth-profile rotation or model fallback (default: unset, which keeps 8 transient retries and 9 rate-limit attempts). Reduce to 2 to stop spending full-context re-sends on a dead endpoint. 0 sends the first transient failure straight to failover; the 90-second outage window and retry delays are unchanged.",
   "agents.defaults.utilityModel":
     "Optional lower-cost model (provider/model or alias) for short internal tasks such as generated titles and progress narration. Unset derives the primary provider's declared small model when available (otherwise the primary model); set to an empty string to disable utility routing.",
   "agents.entries.*.utilityModel":

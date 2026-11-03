@@ -236,6 +236,38 @@ describe("recoverEmbeddedRunAttempt", () => {
     },
   );
 
+  it.each([
+    ["server_error", "WebSocket error"],
+    ["timeout", "LLM request timed out."],
+  ] as const)(
+    "fails over after exactly two same-model %s retries under the operator ceiling",
+    async (_label, errorMessage) => {
+      // The operator ceiling reaches the real recovery handler, not just the controller.
+      const config = { agents: { defaults: { embeddedAgent: { sameModelRetryBudget: 2 } } } };
+      const fixture = await recoverAfterTransportDrop({
+        config,
+        errorMessage,
+        noTools: true,
+        replaySafe: true,
+        fallbackConfigured: true,
+      });
+      const retried = [fixture];
+      for (let retry = 0; retry < 2; retry += 1) {
+        expect(retried.at(-1)?.recovery).toMatchObject({ action: "retry" });
+        expect(fixture.failoverRetryController.transientRetryCount).toBe(retry + 1);
+        expect(await fixture.recover()).toMatchObject({ action: "retry" });
+      }
+      // Budget exhaustion declines the third re-send, which hands the turn to failover.
+      expect(fixture.failoverRetryController.transientRetryCount).toBe(2);
+      await expect(fixture.recover()).resolves.toMatchObject({ action: "proceed" });
+      expect(fixture.failoverRetryController.transientRetryCount).toBe(2);
+      expect(sleepWithAbort).toHaveBeenCalledTimes(2);
+      expect(
+        fixture.onAgentEvent.mock.calls.filter(([event]) => event?.data?.phase === "retrying"),
+      ).toHaveLength(2);
+    },
+  );
+
   it("does not bypass the output-limit budget through empty-error retries", async () => {
     const fixture = await recoverAfterTransportDrop({
       ...outputLimitScenario,

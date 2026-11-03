@@ -62,6 +62,20 @@ const MAX_RATE_LIMIT_PROFILE_ROTATIONS = 1;
 const RETRY_SLEEP_CHUNK_MS = 24 * 60 * 60 * 1000;
 
 type PreparedRuntime = Awaited<ReturnType<typeof prepareEmbeddedRunRuntime>>;
+
+/**
+ * Operator ceiling for same-model transient retries. Each retry re-sends the full
+ * prepared context, so a cap keeps a dead endpoint from spending the whole attempt
+ * budget before failover. Unset preserves the built-in per-reason budget.
+ */
+function resolveConfiguredSameModelRetryBudget(
+  cfg: PreparedEmbeddedRunInput["runParams"]["config"],
+): number | undefined {
+  const configured = cfg?.agents?.defaults?.embeddedAgent?.sameModelRetryBudget;
+  return configured === undefined || !Number.isFinite(configured)
+    ? undefined
+    : Math.max(0, Math.floor(configured));
+}
 export type EmbeddedRunFailoverRetryController = ReturnType<
   typeof createEmbeddedRunFailoverRetryController
 >;
@@ -95,6 +109,7 @@ export function createEmbeddedRunFailoverRetryController(input: {
   const { runParams: params, globalLane, agentDir, fallbackConfigured } = runInput;
   const { provider, modelId, profileFailureStore } = preparedRuntime;
   const advanceAttemptAuthProfile = preparedRuntime.advanceAttemptAuthProfile;
+  const configuredSameModelRetryBudget = resolveConfiguredSameModelRetryBudget(params.config);
   let rateLimitProfileRotations = 0;
   let transientRetryCount = 0;
   let outputLimitRetryCount = 0;
@@ -335,8 +350,15 @@ export function createEmbeddedRunFailoverRetryController(input: {
       }
       rateLimitSeen ||= rateLimit;
       const retryCount = transientRetryCount;
+      // The saved session setting owns the base budget; the config ceiling caps it.
+      const ownBudget =
+        transientRetryBudget ?? (rateLimit ? MAX_RATE_LIMIT_ATTEMPTS - 1 : MAX_TRANSIENT_RETRIES);
+      const cappedBudget =
+        configuredSameModelRetryBudget === undefined
+          ? ownBudget
+          : Math.min(ownBudget, configuredSameModelRetryBudget);
       const retryBudget = Math.min(
-        transientRetryBudget ?? (rateLimit ? MAX_RATE_LIMIT_ATTEMPTS - 1 : MAX_TRANSIENT_RETRIES),
+        cappedBudget,
         rateLimitSeen ? MAX_RATE_LIMIT_ATTEMPTS - 1 : Infinity,
       );
       if (

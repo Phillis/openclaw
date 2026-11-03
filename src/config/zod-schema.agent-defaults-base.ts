@@ -27,6 +27,11 @@ const EmbeddedAgentConfigSchema = z.strictObject({
       cooloffMs: z.number().int().positive().optional(),
     })
     .optional(),
+  /**
+   * Same-model transient retry budget for the embedded runtime's failover controller.
+   * Unset keeps the built-in budget (8 for transient failures, 9 for rate limits).
+   */
+  sameModelRetryBudget: z.number().int().min(0).max(9).optional(),
 });
 
 export const SilentReplyPolicyConfigSchema = z.strictObject({
