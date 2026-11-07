@@ -148,6 +148,25 @@ export async function certifySessionCanonicalValidationPending(
       async ({ assertCurrent: assertReadinessCurrent }) => {
         const shareRuntimeDrain =
           withWorker === withSqliteReclamationWorker && assertCurrentOwner === undefined;
+        /*
+         * RECLAMATION-LATCH FIX (2026-10-27, RCA: 12 occurrences, 8-agent
+         * worst): after a gateway restart, agent DBs reopen with a NEW
+         * generation/identity. The session_canonical_validation_pending rows
+         * persist (trigger-maintained, deleted only on success), and the
+         * readiness scan retries them with claims captured BEFORE the restart
+         * — assertCommitAllowed throws on every attempt, the worker retires
+         * with failure, the rows stay pending, and the LOOP marks the agent
+         * degraded (the "reclamation commit checkpoint expired" latch that
+         * requires stop+doctor --fix+start to clear).
+         *
+         * Fix: when a batch fails with a stale-claim error, reset the claim
+         * so the loop re-PREPARES against the CURRENT database generation.
+         * One re-prepare per drain (bounded: if the fresh claim also fails,
+         * the error propagates as before — no infinite retry).
+         */
+        // Shared across a drain and its single stale-claim retry, so the
+        // retry wrapper can see and reset the bounded retry counter.
+        let staleClaimRetries = 0;
         const drain = async () => {
           let contendedBatches = 0;
           let validation = readValidation();
@@ -305,7 +324,39 @@ export async function certifySessionCanonicalValidationPending(
           completion = shareRuntimeDrain ? runtimeDrains.get(drainKey) : undefined;
           ownsDrain = completion === undefined;
           if (!completion) {
-            completion = drain();
+            const runDrain = async () => {
+              try {
+                return await drain();
+              } catch (error) {
+                /*
+                 * RECLAMATION-LATCH FIX: a stale-claim failure (the agent DB
+                 * generation changed after restart while pending validation
+                 * rows persisted) leaves the claim pointing at the pre-restart
+                 * generation. Reset it so a retry re-prepares against the
+                 * current generation. Bounded to ONE reset per drain.
+                 *
+                 * Only stale-generation classes retry:
+                 * "commit checkpoint expired" (assertCommitAllowed after the
+                 * database reopened with a new generation) and "validation
+                 * admission changed" (identity drift between prepare and
+                 * commit). "database owner is no longer current" is NOT a
+                 * stale-generation signal — it is the revocation/drift verdict
+                 * callers must observe verbatim, so it is never swallowed here.
+                 */
+                const message = error instanceof Error ? error.message : String(error);
+                if (
+                  staleClaimRetries < 1 &&
+                  (message.includes("commit checkpoint expired") ||
+                    message.includes("validation admission changed"))
+                ) {
+                  staleClaimRetries += 1;
+                  claim = undefined;
+                  return await drain();
+                }
+                throw error;
+              }
+            };
+            completion = runDrain();
             if (shareRuntimeDrain) {
               runtimeDrains.set(drainKey, completion);
             }

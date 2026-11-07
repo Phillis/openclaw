@@ -1,4 +1,5 @@
 import { once } from "node:events";
+import { readFile } from "node:fs/promises";
 import fs from "node:fs";
 import path from "node:path";
 import { setImmediate } from "node:timers/promises";
@@ -157,3 +158,34 @@ test.each(["authority", "revocation"])(
     }
   },
 );
+
+/*
+ * RC218 (2026-10-31): the commit-decision wait is an Atomics.wait arbitrated by
+ * the OWNER thread, so its budget must survive the owner's mark-compact pauses.
+ * Measured over the 72h to 2026-10-31 04:43Z (5,261 observed stalls): p50 3.0s,
+ * p90 16.4s, p99 48.3s, max 438s. At the previous 5s value roughly half of all
+ * real stalls exceeded the budget, so a busy-but-healthy gateway refused the
+ * commit, threw "checkpoint expired", and callers were told to restart the
+ * Gateway — which then quarantined every in-flight assignment as stale.
+ *
+ * This pins the budget itself: it must stay comfortably ABOVE the observed p99
+ * (otherwise the restart cascade returns) while remaining BOUNDED (a genuinely
+ * wedged owner must still fail rather than hang forever).
+ */
+test("commit decision budget exceeds the observed p99 stall and stays bounded", async () => {
+  const source = await readFile(
+    new URL("./session-accessor.sqlite-reclamation-commit.ts", import.meta.url),
+    "utf8",
+  );
+  const match = /const COMMIT_DECISION_TIMEOUT_MS = ([\d_]+);/.exec(source);
+  expect(match).not.toBeNull();
+  const budgetMs = Number(match![1]!.replaceAll("_", ""));
+  const observedP99Ms = 48_300;
+  const observedP50Ms = 2_977;
+  // Not merely >= p99 — must clear it with headroom, since the max observed was 438s.
+  expect(budgetMs).toBeGreaterThan(observedP99Ms);
+  // Regression guard for the value that caused the cascade.
+  expect(budgetMs).toBeGreaterThanOrEqual(observedP50Ms * 10);
+  // Still bounded: never a hang.
+  expect(budgetMs).toBeLessThanOrEqual(300_000);
+});

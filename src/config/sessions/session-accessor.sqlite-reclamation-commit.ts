@@ -5,7 +5,36 @@ import {
   withSqliteWriteAdmissionService,
 } from "../../infra/sqlite-transaction.js";
 
-const COMMIT_DECISION_TIMEOUT_MS = 5_000;
+/*
+ * RC218 (2026-10-31, hedge/session RCA 2026-10-30): how long the reclamation
+ * worker waits for the owner to authorize a commit before it refuses.
+ *
+ * Why 60s and not 5s: this wait is an `Atomics.wait` on a SharedArrayBuffer
+ * arbitrated by the OWNER thread, so the timeout has to survive the owner's
+ * V8 mark-compact pauses — the pause IS the queue. Measured over the 72h to
+ * 2026-10-31 04:43Z (5,261 `liveness heartbeat delayed` samples, i.e. stalls
+ * that actually occurred):
+ *
+ *   p50   2.98s | p90  16.4s | p99  48.3s | max 438s
+ *
+ * At the previous 5s value roughly half of all observed stalls exceeded the
+ * budget, so a busy-but-healthy gateway refused commits, threw
+ * "SQLite session reclamation commit checkpoint expired", and every
+ * `sessions.*` call then answered UNAVAILABLE with the advice
+ * "Stop the Gateway ... and restart". Measured consequence: 10,814 such
+ * expiries in the durable log, and 17 of 58 restarts in the 72h window were
+ * coordinated SIGTERMs preceded <=10 min by exactly this burst — each restart
+ * then stalls the controller past the 30s family-lease TTL, bumping the lease
+ * generation and quarantining every in-flight assignment as stale
+ * (33 `startup_recovery_quarantine` aborts on 10-30, 41 on 10-28; ~51 min of
+ * wall clock destroyed per incident).
+ *
+ * 60s sits above p99 (48.3s) while staying small next to the worker's own
+ * liveness/reclaim intervals, so a genuinely dead or wedged owner still fails
+ * in bounded time and the existing fail-closed semantics are unchanged — this
+ * widens the decision window only, never the authorization predicate.
+ */
+const COMMIT_DECISION_TIMEOUT_MS = 60_000;
 const WAITING = 0;
 const REJECTED = 2;
 const COMMITTING = 3;
