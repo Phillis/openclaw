@@ -37,8 +37,8 @@ type DispatchRepositoryOptions = {
   workflowSource?: string;
   targetSource?: Record<string, string>;
   targetAlreadyRemote?: boolean;
-  // Records a PR-branch head that the release branch only received as a squash.
   unreachableContributionRecord?: boolean;
+  releaseNotes?: string;
 };
 const repositoryTemplateDirs = useAutoCleanupTempDirTracker(afterAll);
 const dispatchRepositoryTemplates = new Map<string, ReturnType<typeof createDispatchRepository>>();
@@ -153,11 +153,15 @@ console.log(JSON.stringify({ valid: true, current: { runId: "123" }, root: { run
       [
         "## 2026.8.1",
         "",
-        "Release notes for the selected candidate.",
+        options.releaseNotes ?? "Release notes for the selected candidate.",
         "",
         "### Complete contribution record",
         "",
-        `This audited record covers the complete ${oldWorkflowSha}..${recordTarget} history: 1 in-range PR + 0 retained seed-only PRs = 1 unique PR.`,
+        "This audited record covers the complete " +
+          oldWorkflowSha +
+          ".." +
+          recordTarget +
+          " history: 1 in-range PR + 0 retained seed-only PRs = 1 unique PR.",
         "",
         "#### Pull requests",
         "",
@@ -189,6 +193,7 @@ export function prepareDispatchRepository(root: string, options: DispatchReposit
     options.targetAlreadyRemote !== false,
     options.candidateOwned === true,
     options.unreachableContributionRecord === true,
+    options.releaseNotes ?? null,
   ]);
   let template = dispatchRepositoryTemplates.get(key);
   if (!template) {

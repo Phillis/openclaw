@@ -1,16 +1,15 @@
-import { spawnSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import JSON5 from "json5";
 import type { OxlintConfig } from "oxlint";
-import { reportLimitViolations } from "./lib/check-limits.mts";
+import { releaseBranchForChecks, reportLimitViolations } from "./lib/check-limits.mts";
 import { isDirectRunUrl } from "./lib/direct-run.mjs";
 import { resolveRepoToolBinPath } from "./lib/local-check-runtime.mts";
 import { createManagedCommandInvocation } from "./lib/managed-child-process.mts";
 import {
-  readGitText,
   compareRatchetCounts,
   listRatchetRenames,
   loadRatchetSnapshot,
@@ -45,7 +44,10 @@ function compareLineCapViolations(
 }
 
 function gitPaths(root: string, args: string[]) {
-  return readGitText(root, args).split("\0").filter(Boolean);
+  return execFileSync("git", args, { cwd: root, maxBuffer: 256 * 1024 * 1024 })
+    .toString("utf8")
+    .split("\0")
+    .filter(Boolean);
 }
 
 function collectViolations(
@@ -85,20 +87,13 @@ function collectViolations(
       ".",
     ],
   });
-  // Fork: with the full tree snapshotted post-merge, the JSON diagnostics
-  // stream can exceed spawnSync's default pipe — route stdout through a file.
-  const stdoutFile = path.join(snapshot, ".oxlint-stdout.json");
   const result = spawnSync(invocation.command, invocation.args, {
     cwd: snapshot,
     encoding: "utf8",
-    maxBuffer: 1024 * 1024 * 1024,
+    maxBuffer: 64 * 1024 * 1024,
     shell: invocation.shell,
     windowsVerbatimArguments: invocation.windowsVerbatimArguments,
-    stdio: ["ignore", "pipe", "pipe"],
   });
-  if (result.error && !fs.existsSync(stdoutFile)) {
-    throw result.error ?? new Error("oxlint line-cap probe failed");
-  }
   if (result.error || (result.status !== 0 && result.status !== 1)) {
     throw result.error ?? new Error(result.stderr || "oxlint line-cap probe failed");
   }
@@ -132,7 +127,11 @@ export function main(root = process.cwd(), argv = process.argv.slice(2)) {
     if (args.prune) {
       throw new Error("Line caps have no baseline to prune; extract a coherent sibling module.");
     }
-    const base = resolveRatchetBase(root, { ...args, baseDisabled: args.baseDisabled });
+    if (releaseBranchForChecks(root)) {
+      console.log("Line-cap ratchet skipped for release branch.");
+      return 0;
+    }
+    const base = resolveRatchetBase(root, args);
     if (!base) {
       throw new Error("Line-cap ratchet requires a Git base commit.");
     }

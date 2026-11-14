@@ -7,27 +7,20 @@ import {
   resolveSqliteScope,
   toDatabaseOptions,
 } from "../config/sessions/session-accessor.sqlite-scope.js";
-import type { SessionCollaborationScope } from "../config/sessions/session-collaboration-scope.js";
-import { captureIncognitoSessionOperation } from "../config/sessions/session-incognito-binding.js";
-import type { IncognitoSessionAuthority } from "../config/sessions/session-incognito-contract.js";
+import {
+  captureSessionActorStorageOwner,
+  withSessionActorStorage,
+  type SessionActorStorageBinding,
+} from "../config/sessions/session-actor-storage-binding.js";
+import { readSessionActorStorageResult } from "../config/sessions/session-actor-storage-result.js";
 import { resolveStateDir } from "../config/state-dir.js";
-import { withOpenClawAgentDatabaseReadOnly } from "../state/openclaw-agent-db-readonly.js";
-import {
-  runOpenClawAgentWriteTransaction,
-  withOpenClawAgentDatabaseRuntime,
-} from "../state/openclaw-agent-db.js";
-import {
-  isIncognitoOpenClawAgentSqlitePath,
-  resolveOpenClawAgentSqlitePath,
-} from "../state/openclaw-agent-db.paths.js";
+import { resolveOpenClawAgentSqlitePath } from "../state/openclaw-agent-db.paths.js";
 import { captureOpenClawAgentDatabaseExecution } from "../state/openclaw-agent-execution.js";
 import { openOpenClawAgentSqliteWorkerStore } from "../state/openclaw-agent-worker-store.js";
 import { runOpenClawAgentWriteAdmission } from "../state/openclaw-agent-write-admission.js";
-import {
-  claimHeartbeatOutcomeRowInDatabase,
-  persistHeartbeatOutcomeInDatabase,
-  type HeartbeatOutcomeInput,
-  type HeartbeatOutcomeRow,
+import type {
+  HeartbeatOutcomeInput,
+  HeartbeatOutcomeRow,
 } from "./heartbeat-outcome-store.kernel.js";
 import type { HeartbeatOutcomeWorkerOperations } from "./heartbeat-outcome-store.worker.js";
 import type { HeartbeatWakeSource } from "./heartbeat-wake.js";
@@ -94,7 +87,6 @@ function rowToOutcome(row: HeartbeatOutcomeRow): PersistedHeartbeatOutcome | und
       : {}),
     ...(row.next_check ? { nextCheck: row.next_check } : {}),
     taskNames: parseTaskNames(row.task_names_json),
-    // SAFETY: the only writer (persistHeartbeatOutcome) stores the typed HeartbeatWakeSource union; the guard above excludes null.
     ...(row.wake_source ? { wakeSource: row.wake_source as HeartbeatWakeSource } : {}),
     ...(row.wake_reason ? { wakeReason: row.wake_reason } : {}),
     occurredAt: row.occurred_at,
@@ -113,27 +105,21 @@ export async function persistHeartbeatOutcome(params: {
   wakeReason?: string;
   occurredAt: number;
   env?: NodeJS.ProcessEnv;
-  incognito?: SessionCollaborationScope["incognito"];
+  sessionActor?: SessionActorStorageBinding;
 }): Promise<void> {
-  if (params.response.notify) {
+  if (params.response.notify || params.response.outcome === "no_change") {
     return;
   }
-  // The outcome column CHECK only admits weighted tool outcomes, so quiet
-  // no_change completions persist as `done` + reason "no_change". That reason
-  // is the stable audit marker for a silent poll; any model reason text is
-  // dropped in favor of the contract so quiet rows stay queryable.
-  const quietNoChange = params.response.outcome === "no_change";
   const taskNames = normalizeTaskNames(params.taskNames ?? []);
   const values: HeartbeatOutcomeInput = {
     session_key: params.sessionKey,
     run_session_key: params.runSessionKey,
-    outcome: quietNoChange ? "done" : params.response.outcome,
+    outcome: params.response.outcome,
     summary:
       boundedText(params.response.summary, HEARTBEAT_OUTCOME_SUMMARY_MAX_CHARS) ??
       params.response.outcome,
-    response_reason: quietNoChange
-      ? "no_change"
-      : (boundedText(params.response.reason, HEARTBEAT_OUTCOME_REASON_MAX_CHARS) ?? null),
+    response_reason:
+      boundedText(params.response.reason, HEARTBEAT_OUTCOME_REASON_MAX_CHARS) ?? null,
     priority: params.response.priority ?? null,
     next_check:
       boundedText(params.response.nextCheck, HEARTBEAT_OUTCOME_NEXT_CHECK_MAX_CHARS) ?? null,
@@ -148,50 +134,6 @@ export async function persistHeartbeatOutcome(params: {
   await runHeartbeatOutcomeOperation(params, { type: "persist", input: values });
 }
 
-/**
- * W2 turn-receipt evidence probe (a): whether a persisted heartbeat outcome
- * row exists for THIS run — the row the run wrote (run_session_key match)
- * at or after the beat's start. Read-only over the exact agent database the
- * outcome writer uses; never creates, registers, or migrates a database. A
- * missing table counts as no row; unexpected read failures surface to the
- * caller, which treats them as unknown evidence (fail-open).
- */
-export function hasHeartbeatOutcomeForRun(params: {
-  agentId?: string;
-  defaultAgentId?: string;
-  env?: NodeJS.ProcessEnv;
-  storePath: string;
-  sessionKey: string;
-  runSessionKey: string;
-  minOccurredAt: number;
-}): boolean {
-  const sessionKey = params.sessionKey.trim();
-  if (!sessionKey) {
-    return false;
-  }
-  const resolved = resolveSqliteScope({
-    agentId: params.agentId,
-    defaultAgentId: params.defaultAgentId,
-    env: params.env,
-    storePath: params.storePath,
-    sessionKey,
-  });
-  const result = withOpenClawAgentDatabaseReadOnly((database) => {
-    const row = database.db
-      .prepare("SELECT run_session_key, occurred_at FROM heartbeat_outcomes WHERE session_key = ?")
-      // SAFETY: node:sqlite .get returns UnknownRecord; the query selects exactly
-      // the two columns checked below.
-      .get(sessionKey) as
-      | { run_session_key?: string | null; occurred_at?: number | null }
-      | undefined;
-    if (!row || row.run_session_key !== params.runSessionKey) {
-      return false;
-    }
-    return typeof row.occurred_at === "number" && row.occurred_at >= params.minOccurredAt;
-  }, toDatabaseOptions(resolved));
-  return result.found ? result.value : false;
-}
-
 /** Claims the latest outcome for one user run while allowing that run's retries. */
 export async function claimHeartbeatOutcomeForRun(params: {
   agentId: string;
@@ -200,90 +142,52 @@ export async function claimHeartbeatOutcomeForRun(params: {
   runId: string;
   env?: NodeJS.ProcessEnv;
   assertCurrent?: () => void;
-  incognito?: SessionCollaborationScope["incognito"];
+  sessionActor?: SessionActorStorageBinding;
 }): Promise<PersistedHeartbeatOutcome | undefined> {
   const { assertCurrent } = params;
-  const incognito = params.incognito ?? captureIncognitoSessionOperation(params);
   const row = await runHeartbeatOutcomeOperation(
-    { ...params, incognito },
-    {
-      type: "claim",
-      input: { sessionKey: params.sessionKey, runId: params.runId },
-    },
+    params,
+    { type: "claim", input: { sessionKey: params.sessionKey, runId: params.runId } },
     assertCurrent,
   );
-  if (incognito) {
-    assertCurrent?.();
-    incognito.authority.assertCurrent();
-    incognito.actor.assertReadable();
-  }
   return row ? rowToOutcome(row) : undefined;
 }
 
 async function runHeartbeatOutcomeOperation(
   params: Parameters<typeof resolveSqliteScope>[0] & {
-    incognito?: SessionCollaborationScope["incognito"];
+    sessionActor?: SessionActorStorageBinding;
   },
   command: SqliteWorkerCommand<HeartbeatOutcomeWorkerOperations>,
   assertCurrent: () => void = () => undefined,
 ): Promise<HeartbeatOutcomeRow | undefined> {
+  const authority = { assertCurrent, authorize() {} };
+  const memory = captureSessionActorStorageOwner(params, authority);
+  if (memory) {
+    return withSessionActorStorage(
+      params,
+      {
+        authority,
+        lifetime: { assertCurrent, assertReadable: assertCurrent },
+      },
+      async ({ actor, authority: selectedAuthority }) => {
+        const result =
+          command.type === "persist"
+            ? await actor.storage.mutate(
+                { type: "session.heartbeat.persist", input: command.input },
+                selectedAuthority,
+              )
+            : await actor.storage.mutate(
+                { type: "session.heartbeat.claim", input: command.input },
+                selectedAuthority,
+              );
+        return readSessionActorStorageResult(result);
+      },
+    );
+  }
   const resolved = toDatabaseOptions(resolveSqliteScope(params));
   const env = cloneEnvWithPlatformSemantics(resolved.env ?? process.env);
   env.OPENCLAW_STATE_DIR = resolveStateDir(env);
   const options = { ...resolved, env, path: resolveOpenClawAgentSqlitePath({ ...resolved, env }) };
-  const incognito = params.incognito ?? captureIncognitoSessionOperation(params);
-  if (incognito) {
-    const { actor, authority } = incognito;
-    if (actor.agentId !== options.agentId || actor.path !== options.path) {
-      throw new Error("Heartbeat outcome target differs from its captured incognito actor");
-    }
-    const claim = actor.sessions.captureCurrent(params.sessionKey);
-    const expected = actor.sessions.readSharing(params.sessionKey)?.entry;
-    const current: IncognitoSessionAuthority = {
-      assertCurrent() {
-        assertCurrent();
-        authority.assertCurrent();
-        actor.assertCurrent();
-      },
-      authorize(stage, facts) {
-        if (
-          facts.sharing?.entry?.sessionId !== expected?.sessionId ||
-          facts.sharing?.entry?.lifecycleRevision !== expected?.lifecycleRevision
-        ) {
-          throw new Error("Heartbeat outcome session changed; retry");
-        }
-        return authority.authorize?.(stage, facts);
-      },
-    };
-    current.assertCurrent();
-    return actor.sessions.withSharedState(async () => {
-      const result = await actor.sessions.sideData(current, {
-        type: `session.heartbeat.${command.type}`,
-        input: command.input,
-      });
-      current.assertCurrent();
-      claim.assertCurrent();
-      return result;
-    });
-  }
-  if (isIncognitoOpenClawAgentSqlitePath(options.path, options)) {
-    // Incognito retains its sole in-memory owner until that owner is migrated as a whole.
-    return runOpenClawAgentWriteAdmission(
-      options,
-      () =>
-        runOpenClawAgentWriteTransaction(
-          ({ db }) => {
-            assertCurrent();
-            return command.type === "persist"
-              ? persistHeartbeatOutcomeInDatabase(db, command.input)
-              : claimHeartbeatOutcomeRowInDatabase(db, command.input);
-          },
-          options,
-          { operationLabel: `heartbeat.outcome.${command.type}` },
-        ),
-      true,
-    );
-  }
   // Retain the lifecycle before queuing so close cannot turn waiting work into a fresh open.
   const execution = captureOpenClawAgentDatabaseExecution(options);
   const assertQueuedCurrent = () => {
@@ -293,30 +197,22 @@ async function runHeartbeatOutcomeOperation(
   try {
     return await runOpenClawAgentWriteAdmission(
       options,
-      () =>
-        withOpenClawAgentDatabaseRuntime(
+      async () => {
+        const worker = await openOpenClawAgentSqliteWorkerStore<HeartbeatOutcomeWorkerOperations>(
           options,
-          async ({ db }) => {
-            assertQueuedCurrent();
-            const worker =
-              await openOpenClawAgentSqliteWorkerStore<HeartbeatOutcomeWorkerOperations>(
-                options,
-                db,
-                {
-                  moduleUrl: resolveRuntimeWorkerUrl(
-                    runtimeProcessEntrypoints.heartbeatOutcomeStore,
-                  ),
-                  input: undefined,
-                },
-              );
-            try {
-              return await worker.execute(command, assertQueuedCurrent);
-            } finally {
-              await worker.close();
-            }
+          { execution },
+          {
+            moduleUrl: resolveRuntimeWorkerUrl(runtimeProcessEntrypoints.heartbeatOutcomeStore),
+            input: undefined,
           },
-          assertQueuedCurrent,
-        ),
+        );
+        try {
+          // An absent database has no durable base session or outcome to claim.
+          return (await worker.executeExisting(command, assertQueuedCurrent))?.value;
+        } finally {
+          await worker.close();
+        }
+      },
       true,
     );
   } finally {
@@ -364,7 +260,6 @@ export async function claimHeartbeatContextForUserRun(
     return undefined;
   }
   const { assertCurrent } = params;
-  const incognito = params.incognito ?? captureIncognitoSessionOperation(params);
   if (!assertCurrent) {
     throw new Error("Heartbeat outcome context requires an active admitted run");
   }
@@ -372,10 +267,7 @@ export async function claimHeartbeatContextForUserRun(
   const outcome = await claimHeartbeatOutcomeForRun({
     ...params,
     sessionKey: params.sessionKey,
-    incognito,
   });
   assertCurrent();
-  incognito?.authority.assertCurrent();
-  incognito?.actor.assertReadable();
   return buildHeartbeatOutcomeContext(outcome);
 }

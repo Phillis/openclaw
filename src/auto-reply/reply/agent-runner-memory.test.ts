@@ -30,6 +30,10 @@ import { withSessionCompactionPersistenceAsync } from "../../agents/sessions/ses
 import { SessionManager } from "../../agents/sessions/session-manager.js";
 import { makeAssistantMessageFixture } from "../../agents/test-helpers/assistant-message-fixtures.js";
 import { ZERO_USAGE_FIXTURE } from "../../agents/test-helpers/usage-fixtures.js";
+import {
+  clearRuntimeConfigSnapshot,
+  setRuntimeConfigSnapshot,
+} from "../../config/runtime-snapshot.js";
 import type { InternalSessionEntry as SessionEntry } from "../../config/sessions.js";
 import {
   appendTranscriptEvent,
@@ -40,7 +44,7 @@ import {
   waitForSessionTranscriptProjection,
 } from "../../config/sessions/session-accessor.js";
 import { readActiveTranscriptStats } from "../../config/sessions/session-accessor.sqlite-history.test-support.js";
-import { replaceTranscriptEvents } from "../../config/sessions/session-accessor.sqlite-transcript-write.js";
+import { replaceTranscriptEvents } from "../../config/sessions/session-accessor.sqlite-transcript-write.test-support.js";
 import { projectCompactionAccountingPatch } from "../../config/sessions/session-entry-projection.js";
 import { resolveSessionStorePathForScope } from "../../config/sessions/session-store-path.js";
 import * as transcriptAccounting from "../../config/sessions/session-transcript-accounting.js";
@@ -134,10 +138,9 @@ type MemoryFlushTestParams = Parameters<typeof runMemoryFlushIfNeededRaw>[0] & {
 
 async function runMemoryFlushIfNeeded(params: MemoryFlushTestParams) {
   const { modelContextTokens, ...runParams } = params;
-  return await runMemoryFlushIfNeededRaw({
-    ...runParams,
-    cfg: withTestModelContextTokens({ ...runParams, contextTokens: modelContextTokens }),
-  });
+  const cfg = withTestModelContextTokens({ ...runParams, contextTokens: modelContextTokens });
+  setRuntimeConfigSnapshot(cfg);
+  return await runMemoryFlushIfNeededRaw({ ...runParams, cfg });
 }
 
 type PreflightCompactionTestParams = Parameters<typeof runSessionCompactionIfNeededRaw>[0] & {
@@ -146,10 +149,9 @@ type PreflightCompactionTestParams = Parameters<typeof runSessionCompactionIfNee
 
 async function runSessionCompactionIfNeeded(params: PreflightCompactionTestParams) {
   const { modelContextTokens, ...runParams } = params;
-  return await runSessionCompactionIfNeededRaw({
-    ...runParams,
-    cfg: withTestModelContextTokens({ ...runParams, contextTokens: modelContextTokens }),
-  });
+  const cfg = withTestModelContextTokens({ ...runParams, contextTokens: modelContextTokens });
+  setRuntimeConfigSnapshot(cfg);
+  return await runSessionCompactionIfNeededRaw({ ...runParams, cfg });
 }
 
 function createSessionEntry(overrides: Partial<SessionEntry> = {}): SessionEntry {
@@ -358,6 +360,24 @@ describe("runMemoryFlushIfNeeded", () => {
     };
   }
 
+  async function createOversizedByteCompactionFixture() {
+    const storePath = path.join(rootDir, "sessions.json");
+    const sessionKey = "main";
+    await writeTranscript([
+      { type: "message", message: { role: "user", content: "x".repeat(256) } },
+    ]);
+    const sessionEntry: SessionEntry = createFlushSessionEntry({
+      totalTokens: 10,
+      compactionCount: 0,
+    });
+    await upsertSessionEntryCore({ agentId: "main", sessionKey, storePath }, sessionEntry);
+    const run = async (entry: SessionEntry, maxActiveTranscriptBytes = "10b") =>
+      await runDefaultPreflight(entry, {
+        cfg: compactionConfig({ maxActiveTranscriptBytes }),
+      });
+    return { run, sessionEntry, storePath };
+  }
+
   beforeAll(async () => {
     // openclaw-temp-dir: allow removal must await the agent database drain below
     suiteRoot = await fs.mkdtemp(path.join(os.tmpdir(), "openclaw-memory-unit-"));
@@ -418,6 +438,7 @@ describe("runMemoryFlushIfNeeded", () => {
   });
 
   afterEach(async () => {
+    clearRuntimeConfigSnapshot();
     cliBackendsTesting.resetDepsForTest();
     setActivePluginRegistry(createEmptyPluginRegistry());
     clearMemoryPluginState();
@@ -1525,6 +1546,146 @@ describe("runMemoryFlushIfNeeded", () => {
     expect(compactCall.currentTokenCount).toBeGreaterThanOrEqual(100_000);
   });
 
+  it("preserves token-pressure compaction while byte retries are latched", async () => {
+    const fixture = await createOversizedByteCompactionFixture();
+
+    await fixture.run(fixture.sessionEntry);
+    const tokenHeavyEntry: SessionEntry = {
+      ...loadMainSessionEntry(fixture.storePath),
+      totalTokens: 90_000,
+      totalTokensFresh: true,
+      totalTokensVersion: 1,
+    };
+    await fixture.run(tokenHeavyEntry);
+
+    expect(compactEmbeddedAgentSessionMock).toHaveBeenCalledTimes(2);
+    expect(requireCompactEmbeddedAgentSessionCall(1).preflightCompactionTrigger).toBe("tokens");
+  });
+
+  it("latches upgraded Codex byte preflight when the successful mock omits the host callback", async () => {
+    const scope = sessionScope("agent:main:main", "sqlite-codex-byte-guard-upgraded.json");
+    const { sessionKey, storePath } = scope;
+    await upsertSessionEntryCore(scope, { sessionId: "session", updatedAt: 10 });
+    await replaceTranscriptEvents(scope, [
+      { message: { role: "user", content: "x".repeat(256) }, type: "message" },
+    ]);
+    expect(readTranscriptStatsSync(scope).sizeBytes).toBeGreaterThan(10);
+
+    const sessionEntry: SessionEntry = createFlushSessionEntry({
+      totalTokens: 10,
+      compactionCount: 0,
+      agentRuntimeOverride: "codex",
+      agentHarnessId: "openclaw",
+    });
+    const sessionStore = { [sessionKey]: sessionEntry };
+    const replyOperation = createReplyOperation();
+    const run = async (entry: SessionEntry | undefined) =>
+      await runCodexBytePreflight(entry, {
+        sessionStore,
+        sessionKey,
+        storePath,
+        ...createCompactionLifecycle(replyOperation),
+      });
+
+    let entry = await run(sessionEntry);
+    entry = await run(entry);
+
+    expect(entry?.compactionCount).toBe(1);
+    expect(replyOperation.setPhase).toHaveBeenCalledWith("preflight_compacting");
+    expect(compactEmbeddedAgentSessionMock).toHaveBeenCalledTimes(1);
+    expect(requireCompactEmbeddedAgentSessionCall()).toMatchObject({
+      agentHarnessId: "codex",
+      contextTokenBudget: 1_000_000,
+      deferOwningContextEngineCompaction: false,
+      preflightCompactionTrigger: "transcript_bytes",
+      preflightRequired: true,
+      sessionId: "session",
+      sessionKey,
+      trigger: "budget",
+    });
+    expect(compactEmbeddedAgentSessionMock.mock.calls[0]?.[1]).toMatchObject({
+      transcriptBytePreflightHarness: "codex",
+      onHostCompactionCommitted: expect.any(Function),
+    });
+    const latchedEntry = loadSessionEntry({ storePath, sessionKey });
+    expect(latchedEntry?.transcriptByteCompactionLatch).toMatchObject({
+      sessionId: "session",
+      maxBytes: 10,
+    });
+    const latchedBytes = latchedEntry?.transcriptByteCompactionLatch?.activeBytes ?? 0;
+    expect(latchedBytes).toBeGreaterThan(0);
+
+    await replaceTranscriptEvents(scope, [
+      { message: { role: "user", content: "x".repeat(260) }, type: "message" },
+    ]);
+    const growthBytes = readActiveTranscriptStats(scope).sizeBytes - latchedBytes;
+    expect(growthBytes).toBeGreaterThan(0);
+    expect(growthBytes).toBeLessThan(10);
+    entry = await run(entry);
+    expect(entry?.compactionCount).toBe(1);
+    expect(compactEmbeddedAgentSessionMock).toHaveBeenCalledTimes(1);
+
+    await replaceTranscriptEvents(scope, [
+      { message: { role: "user", content: "x".repeat(512) }, type: "message" },
+    ]);
+    entry = await run(entry);
+
+    expect(entry?.compactionCount).toBe(2);
+    expect(compactEmbeddedAgentSessionMock).toHaveBeenCalledTimes(2);
+    expect(
+      loadSessionEntry({ storePath, sessionKey })?.transcriptByteCompactionLatch?.activeBytes,
+    ).toBeGreaterThan(latchedBytes);
+  });
+
+  it("records tokens compaction before a queued continuation claims the session", async () => {
+    const sessionKey = "agent:main:main";
+    const storePath = path.join(rootDir, "preflight-handoff.json");
+    const scope = { agentId: "main", sessionId: "session", sessionKey, storePath };
+    await upsertSessionEntryCore(scope, {
+      sessionId: "session",
+      updatedAt: 1,
+      totalTokens: 95_000,
+      totalTokensFresh: true,
+      totalTokensVersion: 1,
+      compactionCount: 0,
+      activeWriterRunId: "preflight",
+    });
+    const manager = await SessionManager.openAsync(scope, rootDir);
+    await manager.appendMessageAsync(makeUserMessage("Earlier discussion. ".repeat(100), 1));
+    const entry = loadSessionEntry(scope)!;
+    incrementCompactionCountMock.mockImplementation(incrementCompactionCount);
+    compactEmbeddedAgentSessionMock.mockImplementationOnce(async (_params, host) => {
+      await host?.onHostCompactionCommitted?.({
+        entry,
+        tokensAfter: 42,
+        compactionKind: "context-engine",
+      });
+      // The backend releases its lane before its caller's await resumes.
+      await upsertSessionEntryCore(scope, { activeWriterRunId: "queued-continuation" });
+      return {
+        ok: true,
+        compacted: true,
+        compactionKind: "context-engine",
+        result: { tokensAfter: 42 },
+      };
+    });
+
+    await expect(
+      runDefaultPreflight(entry, {
+        sessionKey,
+        storePath,
+        cfg: compactionConfig({
+          maxActiveTranscriptBytes: "100mb",
+        }),
+      }),
+    ).resolves.toMatchObject({ compactionCount: 1 });
+    expect(loadSessionEntry(scope)).toMatchObject({
+      activeWriterRunId: "queued-continuation",
+      compactionCount: 1,
+    });
+    expect(incrementCompactionCountMock).toHaveBeenCalledOnce();
+  });
+
   it("persists Codex byte accounting before the accepted compactor returns", async () => {
     const scope = sessionScope("agent:main:main", "sqlite-codex-held-accounting.json");
     const { sessionKey, storePath } = scope;
@@ -1688,7 +1849,6 @@ describe("runMemoryFlushIfNeeded", () => {
     expect(loadMainSessionEntry(fixture.storePath).compactionCount).toBe(1);
     expect(loadMainSessionEntry(fixture.storePath).transcriptByteCompactionLatch).toEqual({
       activeBytes: settledBytes,
-      latchedAt: expect.any(Number),
       sessionId: "session",
       maxBytes: 10,
     });

@@ -43,7 +43,7 @@ function createController(
   fallbackConfigured = false,
   abortSignal?: AbortSignal,
   onRetryWait?: ControllerInput["runInput"]["runParams"]["onRetryWait"],
-  config?: ControllerInput["runInput"]["runParams"]["config"],
+  isFinalFallbackAttempt?: boolean,
 ) {
   return createEmbeddedRunFailoverRetryController({
     runInput: {
@@ -51,7 +51,7 @@ function createController(
         runId: "run:failover-retry-controller-test",
         abortSignal,
         onRetryWait,
-        config,
+        isFinalFallbackAttempt,
       } as ControllerInput["runInput"]["runParams"],
       globalLane: "test",
       agentDir: "/tmp/openclaw-failover-retry-controller-test",
@@ -84,6 +84,20 @@ describe("createEmbeddedRunFailoverRetryController", () => {
     mocks.sleepWithAbort.mockReset().mockResolvedValue(undefined);
     mocks.warn.mockClear();
     rateLimitContext.logFallbackDecision.mockClear();
+  });
+
+  it("reports the one output-limit continuation independently of transient attempts", async () => {
+    const controller = createController(vi.fn(async () => false));
+    await controller.maybeRetryTransient({ reason: "server_error" });
+    const onRetry = vi.fn();
+    expect(await controller.maybeRetryTransient({ reason: "output_limit", onRetry })).toBe(true);
+    expect(mocks.warn).toHaveBeenLastCalledWith(
+      expect.stringContaining("output-limit continuation 1/1"),
+    );
+    expect(onRetry).toHaveBeenCalledWith(
+      expect.objectContaining({ attempt: 1, maxRetries: 1, reason: "output_limit" }),
+    );
+    expect(await controller.maybeRetryTransient({ reason: "output_limit" })).toBe(false);
   });
 
   it("reports bounded retry-owner reasons without provider or credential metadata", async () => {
@@ -195,6 +209,28 @@ describe("createEmbeddedRunFailoverRetryController", () => {
     },
   );
 
+  it("fails over immediately for Anthropic spend-cap usage-limit wording", async () => {
+    const controller = createController(
+      vi.fn(async () => false),
+      true,
+    );
+    controller.observeAttempt({ providerRetryMaxRetries: 3 });
+    const onRetry = vi.fn();
+
+    await expect(
+      controller.maybeRetryTransient({
+        reason: "rate_limit",
+        message:
+          'HTTP 400: {"type":"error","error":{"type":"invalid_request_error","message":"You have reached your specified API usage limits. You will regain access on 2026-11-01 at 00:00 UTC."}}',
+        onRetry,
+      }),
+    ).resolves.toBe(false);
+
+    expect(mocks.sleepWithAbort).not.toHaveBeenCalled();
+    expect(onRetry).not.toHaveBeenCalled();
+    expect(controller.transientRetryCount).toBe(0);
+  });
+
   it("retains the non-rate retry window after a long rate-limit wait", async () => {
     let nowMs = 1_000_000;
     const dateNow = vi.spyOn(Date, "now").mockImplementation(() => nowMs);
@@ -209,6 +245,57 @@ describe("createEmbeddedRunFailoverRetryController", () => {
     } finally {
       dateNow.mockRestore();
     }
+  });
+
+  it.each([
+    [true, true, false, false],
+    [false, true, false, true],
+    [true, false, false, true],
+    [true, true, true, true],
+  ])(
+    "handles organization TPM exhaustion (fallback=%s, replaySafe=%s, final=%s)",
+    async (fallback, replaySafe, isFinal, retries) => {
+      const advanceAuthProfile = vi.fn(async () => true);
+      const controller = createController(
+        advanceAuthProfile,
+        fallback,
+        undefined,
+        undefined,
+        isFinal,
+      );
+      const message =
+        "429 Rate limit reached for mock-1 in organization org-example on tokens per min (TPM): Limit 10000, Used 9900, Requested 200. Please try again in 1s.";
+      await expect(
+        controller.maybeRetryTransient({
+          reason: "rate_limit",
+          message,
+          failoverEligible: replaySafe,
+        }),
+      ).resolves.toBe(retries);
+      expect(mocks.sleepWithAbort).toHaveBeenCalledTimes(retries ? 1 : 0);
+      await expect(controller.advanceAuthProfile("rate_limit", rateLimitContext)).resolves.toBe(
+        retries,
+      );
+      expect(advanceAuthProfile).toHaveBeenCalledTimes(retries ? 1 : 0);
+    },
+  );
+
+  it("skips credential rotation even when the classifier has already ruled out same-model retry", async () => {
+    const advanceAuthProfile = vi.fn(async () => true);
+    const controller = createController(advanceAuthProfile, true);
+    await expect(
+      controller.maybeRetryTransient({
+        reason: "rate_limit",
+        sameModelRetry: false,
+        message:
+          "429 Rate limit reached for mock-1 in organization org-example on tokens per min (TPM). Please try again in 90s.",
+      }),
+    ).resolves.toBe(false);
+    await expect(controller.advanceAuthProfile("rate_limit", rateLimitContext)).resolves.toBe(
+      false,
+    );
+    expect(advanceAuthProfile).not.toHaveBeenCalled();
+    expect(mocks.sleepWithAbort).not.toHaveBeenCalled();
   });
 
   it("leaves exhausted usage windows to profile failover", async () => {
@@ -490,95 +577,6 @@ describe("createEmbeddedRunFailoverRetryController", () => {
     expect(mocks.sleepWithAbort).toHaveBeenCalledTimes(budget);
   });
 
-  it.each([
-    ["server_error", 8],
-    ["timeout", 8],
-    ["rate_limit", 9],
-  ] as const)(
-    "keeps the built-in %s budget when no operator ceiling is configured (%i retries)",
-    async (reason, expectedBudget) => {
-      const controller = createController(vi.fn(async () => false));
-      const onRetry = vi.fn();
-      for (let retry = 0; retry < expectedBudget; retry++) {
-        await expect(controller.maybeRetryTransient({ reason, onRetry })).resolves.toBe(true);
-        expect(onRetry).toHaveBeenLastCalledWith(
-          expect.objectContaining({ maxRetries: expectedBudget }),
-        );
-      }
-      await expect(controller.maybeRetryTransient({ reason, onRetry })).resolves.toBe(false);
-      expect(controller.transientRetryCount).toBe(expectedBudget);
-      expect(onRetry).toHaveBeenCalledTimes(expectedBudget);
-      expect(mocks.sleepWithAbort).toHaveBeenCalledTimes(expectedBudget);
-      // The visible retry line keeps the historical budget so operators can compare runs.
-      expect(mocks.warn.mock.calls.at(-1)?.[0]).toContain(
-        `transient same-model retry ${expectedBudget}/${expectedBudget} for openai/gpt-5.6-luna reason=${reason}`,
-      );
-    },
-  );
-
-  it.each([["server_error"], ["timeout"], ["overloaded"], ["rate_limit"]] as const)(
-    "caps same-model %s retries at the operator ceiling and fails over after exactly two",
-    async (reason) => {
-      const controller = createController(
-        vi.fn(async () => false),
-        true,
-        undefined,
-        undefined,
-        {
-          agents: { defaults: { embeddedAgent: { sameModelRetryBudget: 2 } } },
-        },
-      );
-      const onRetry = vi.fn();
-      for (let retry = 0; retry < 2; retry++) {
-        await expect(controller.maybeRetryTransient({ reason, onRetry })).resolves.toBe(true);
-        expect(onRetry).toHaveBeenLastCalledWith(expect.objectContaining({ maxRetries: 2 }));
-        expect(mocks.warn.mock.calls.at(-1)?.[0]).toContain(
-          `transient same-model retry ${retry + 1}/2 for openai/gpt-5.6-luna reason=${reason}`,
-        );
-      }
-      // Budget exhaustion declines the third attempt, which is what hands the turn to failover.
-      await expect(controller.maybeRetryTransient({ reason, onRetry })).resolves.toBe(false);
-      expect(controller.transientRetryCount).toBe(2);
-      expect(onRetry).toHaveBeenCalledTimes(2);
-      expect(mocks.sleepWithAbort).toHaveBeenCalledTimes(2);
-    },
-  );
-
-  it("never raises the saved session budget from a larger operator ceiling", async () => {
-    const controller = createController(
-      vi.fn(async () => false),
-      false,
-      undefined,
-      undefined,
-      {
-        agents: { defaults: { embeddedAgent: { sameModelRetryBudget: 9 } } },
-      },
-    );
-    controller.observeAttempt({ providerRetryMaxRetries: 1 });
-    await expect(controller.maybeRetryTransient({ reason: "timeout" })).resolves.toBe(true);
-    await expect(controller.maybeRetryTransient({ reason: "timeout" })).resolves.toBe(false);
-    expect(controller.transientRetryCount).toBe(1);
-  });
-
-  it("sends the first transient failure straight to failover when the ceiling is zero", async () => {
-    const controller = createController(
-      vi.fn(async () => false),
-      true,
-      undefined,
-      undefined,
-      {
-        agents: { defaults: { embeddedAgent: { sameModelRetryBudget: 0 } } },
-      },
-    );
-    const onRetry = vi.fn();
-    await expect(controller.maybeRetryTransient({ reason: "timeout", onRetry })).resolves.toBe(
-      false,
-    );
-    expect(controller.transientRetryCount).toBe(0);
-    expect(onRetry).not.toHaveBeenCalled();
-    expect(mocks.sleepWithAbort).not.toHaveBeenCalled();
-  });
-
   it("reports the scheduled recovery before waiting for backoff", async () => {
     vi.useFakeTimers();
     const random = vi.spyOn(Math, "random").mockReturnValue(0);
@@ -606,6 +604,31 @@ describe("createEmbeddedRunFailoverRetryController", () => {
       random.mockRestore();
       vi.useRealTimers();
     }
+  });
+
+  it("continues transient recovery when the retry status callback rejects", async () => {
+    const closeRetryWait = vi.fn();
+    const onRetryWait = vi.fn(() => closeRetryWait);
+    const controller = createController(
+      vi.fn(async () => false),
+      false,
+      undefined,
+      onRetryWait,
+    );
+    controller.observeAttempt({ providerRetryMaxRetries: 1 });
+    const onRetry = vi.fn(async () => {
+      throw new Error("event sink disconnected");
+    });
+
+    await expect(controller.maybeRetryTransient({ reason: "server_error", onRetry })).resolves.toBe(
+      true,
+    );
+
+    expect(onRetry).toHaveBeenCalledOnce();
+    expect(onRetryWait).toHaveBeenCalledOnce();
+    expect(mocks.sleepWithAbort).toHaveBeenCalledOnce();
+    expect(closeRetryWait).toHaveBeenCalledWith(true);
+    expect(controller.transientRetryCount).toBe(1);
   });
 
   it("escalates after one successful rate-limit rotation without advancing again", async () => {

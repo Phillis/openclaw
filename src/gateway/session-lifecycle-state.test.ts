@@ -1,7 +1,11 @@
 /**
  * Session lifecycle state derivation tests.
  */
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import {
+  clearRuntimeConfigSnapshot,
+  setRuntimeConfigSnapshot,
+} from "../config/runtime-snapshot.js";
 import type { InternalSessionEntry as SessionEntry } from "../config/sessions.js";
 import { getAgentEventLifecycleGeneration } from "../infra/agent-events.js";
 
@@ -78,6 +82,9 @@ function persistLifecycle(
 }
 
 describe("session lifecycle state", () => {
+  beforeEach(() => setRuntimeConfigSnapshot({}));
+  afterEach(clearRuntimeConfigSnapshot);
+
   const goalEntry: SessionEntry = {
     sessionId: "goal-session",
     updatedAt: 1_000,
@@ -445,6 +452,103 @@ describe("session lifecycle state", () => {
       endedAt: 1_800,
       runtimeMs: 750,
       abortedLastRun,
+    });
+  });
+
+  it("records a tool execution timeout as a resumable safe checkpoint", async () => {
+    const started = await persistLifecycle(
+      { sessionId: "session-id", updatedAt: 900 },
+      {
+        ts: 1_000,
+        sessionId: "session-id",
+        runId: "tool-run",
+        data: { phase: "start", startedAt: 1_000 },
+      },
+    );
+    const interrupted = await persistLifecycle(started, {
+      ts: 2_000,
+      sessionId: "session-id",
+      runId: "tool-run",
+      data: {
+        phase: "error",
+        startedAt: 1_000,
+        endedAt: 2_000,
+        status: "timed_out",
+        timeoutPhase: "tool_execution",
+        providerStarted: true,
+      },
+    });
+
+    expect(interrupted).toMatchObject({
+      status: "interrupted",
+      abortedLastRun: true,
+      restartRecoveryForceSafeTools: true,
+      lifecycleRunId: undefined,
+      lastRunId: "tool-run",
+      lastRunError: expect.stringContaining("unknown outcome"),
+      mainRestartRecovery: {
+        cycleId: expect.any(String),
+        revision: 1,
+        chargedAttempts: 0,
+        safeToolsRequired: true,
+      },
+      restartRecoveryRuns: [
+        { runId: "tool-run", lifecycleGeneration: getAgentEventLifecycleGeneration() },
+      ],
+    });
+
+    const settled: SessionEntry = {
+      ...interrupted,
+      status: "done",
+      abortedLastRun: false,
+      mainRestartRecovery: undefined,
+      restartRecoveryForceSafeTools: undefined,
+      restartRecoveryRuns: undefined,
+    };
+    const replayed = await persistLifecycle(settled, {
+      ts: 2_000,
+      sessionId: "session-id",
+      runId: "tool-run",
+      data: {
+        phase: "error",
+        startedAt: 1_000,
+        endedAt: 2_000,
+        status: "timed_out",
+        timeoutPhase: "tool_execution",
+        providerStarted: true,
+      },
+    });
+    expect(replayed).toEqual(settled);
+  });
+
+  it("requires safe tools when a tool timeout joins an existing recovery cycle", async () => {
+    const interrupted = await persistLifecycle(
+      {
+        sessionId: "session-id",
+        updatedAt: 1_000,
+        lifecycleRunId: "tool-run",
+        mainRestartRecovery: { cycleId: "existing-cycle", revision: 3, chargedAttempts: 2 },
+      },
+      {
+        ts: 2_000,
+        sessionId: "session-id",
+        runId: "tool-run",
+        data: {
+          phase: "error",
+          startedAt: 1_000,
+          endedAt: 2_000,
+          status: "timed_out",
+          timeoutPhase: "tool_execution",
+          providerStarted: true,
+        },
+      },
+    );
+
+    expect(interrupted.mainRestartRecovery).toEqual({
+      cycleId: "existing-cycle",
+      revision: 3,
+      chargedAttempts: 2,
+      safeToolsRequired: true,
     });
   });
 

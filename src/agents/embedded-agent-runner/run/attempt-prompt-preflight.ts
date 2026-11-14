@@ -1,5 +1,5 @@
 import { CompactionReplayRefreshRequiredError } from "@openclaw/ai/transports";
-import type { AssembleResult, ContextEngine } from "../../../context-engine/types.js";
+import type { AssembleResult } from "../../../context-engine/types.js";
 import type { AgentRunAttemptFailureSource } from "../../agent-run-terminal-outcome.js";
 import { sanitizeCompactionReplayMessages } from "../../compaction-replay.js";
 import { DEFAULT_CONTEXT_TOKENS } from "../../defaults.js";
@@ -42,12 +42,6 @@ type PreflightRecoveryBudgetSnapshot = Pick<
 // Carries the measured prompt budget into the outer recovery loop. The synthetic
 // precheck error is only a routing signal, so compaction engines need these
 // fields to compact against the prompt OpenClaw actually rendered.
-// Rough share of the shipped prompt the context engine's estimate does not
-// cover (~20% host-side overhead: system prompt, tool schemas, serialization).
-// Gates the engine-fit precheck against an overhead-adjusted budget so a
-// conservative engine estimate cannot slip a doomed prompt past the precheck.
-const ENGINE_FIT_OVERHEAD_RATIO = 0.8;
-
 function buildPreflightRecoveryBudgetSnapshot(snapshot: PreflightRecoveryBudgetSnapshot) {
   return {
     estimatedPromptTokens: snapshot.estimatedPromptTokens,
@@ -143,9 +137,8 @@ export async function prepareEmbeddedAttemptPromptPreflight(input: {
   appendOnlyRuntimeContext?: boolean;
   attempt: AttemptPromptPreflightParams &
     Pick<EmbeddedRunAttemptParams, "model" | "runtimePlan" | "authProfileId">;
-  activeContextEngine?: Pick<ContextEngine, "info">;
   compactionReplayEnabled: boolean;
-  contextEngineAssemblySucceeded: boolean;
+  providerCompactionAtRequestBoundary?: boolean;
   contextEnginePromptAuthority: NonNullable<AssembleResult["promptAuthority"]>;
   contextTokenBudget: number;
   hookMessagesForCurrentPrompt: AgentMessage[];
@@ -160,8 +153,6 @@ export async function prepareEmbeddedAttemptPromptPreflight(input: {
   toolResultMaxChars: number;
   toolSchemaTokens?: number;
   unwindowedContextEngineMessagesForPrecheck?: AgentMessage[];
-  /** Engine-assembly token estimate; keeps the host precheck active when it exceeds the attempt budget. */
-  contextEngineEstimatedTokens?: number;
 }): Promise<AttemptPromptPreflightState> {
   const { attempt } = input;
   const boundaryOptions = {
@@ -180,6 +171,11 @@ export async function prepareEmbeddedAttemptPromptPreflight(input: {
     return { ...input.state };
   }
   if ((input.pendingInputTokens ?? 0) >= input.contextTokenBudget) {
+    if (input.providerCompactionAtRequestBoundary) {
+      log.warn(
+        "ChatGPT V2 compaction unavailable; falling back to client compaction: pending input exceeds the context budget",
+      );
+    }
     return {
       ...input.state,
       preflightRecovery: { route: "compact_only" },
@@ -219,32 +215,6 @@ export async function prepareEmbeddedAttemptPromptPreflight(input: {
       skipPromptSubmission: true,
     };
   }
-  const contextEngineEstimateExceedsBudget =
-    input.contextEngineEstimatedTokens !== undefined &&
-    input.contextEngineEstimatedTokens >=
-      Math.floor(input.contextTokenBudget * ENGINE_FIT_OVERHEAD_RATIO);
-  if (contextEngineEstimateExceedsBudget && input.contextEngineAssemblySucceeded) {
-    log.warn(
-      `[context-overflow-precheck] engine estimate ${input.contextEngineEstimatedTokens} exceeds ` +
-        `effective attempt budget ${Math.floor(input.contextTokenBudget * ENGINE_FIT_OVERHEAD_RATIO)} (raw ${input.contextTokenBudget}, ` +
-        `overhead ratio ${ENGINE_FIT_OVERHEAD_RATIO}); keeping host precheck active ` +
-        `provider=${attempt.provider}/${attempt.modelId} ` +
-        `sessionKey=${attempt.sessionKey ?? attempt.sessionId}`,
-    );
-  }
-  if (
-    input.contextEngineAssemblySucceeded &&
-    input.activeContextEngine?.info.ownsCompaction &&
-    input.contextEnginePromptAuthority !== "preassembly_may_overflow" &&
-    !preemptiveCompaction.compactionReplay &&
-    !contextEngineEstimateExceedsBudget
-  ) {
-    log.info(
-      `[context-overflow-precheck] skipped: context engine "${input.activeContextEngine.info.id}" owns compaction`,
-    );
-    return { ...input.state };
-  }
-
   const precheckSummary = {
     result: preemptiveCompaction,
     provider: attempt.provider,
@@ -264,7 +234,11 @@ export async function prepareEmbeddedAttemptPromptPreflight(input: {
     }),
   );
   const checkpointPressure = preemptiveCompaction.compactionReplay;
-  if (checkpointPressure && checkpointPressure.route !== "fits") {
+  if (
+    checkpointPressure &&
+    checkpointPressure.route !== "fits" &&
+    !input.providerCompactionAtRequestBoundary
+  ) {
     // Only the actual canonical window can require recovery; the raw-history
     // maximum above remains diagnostic even when it exceeds this window.
     return {

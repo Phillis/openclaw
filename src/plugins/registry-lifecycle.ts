@@ -138,20 +138,11 @@ export function getPluginRegistryGatewayOwner(
   return gatewayOwners.get(getPluginRegistryResourceOwner(registry)) ?? undefined;
 }
 
-/** Retired callbacks may still need their admitting Gateway to recognize removed plugins. */
-export function getPluginInstanceGatewayOwner(owner: PluginInstanceOwner) {
-  return owner.registry
-    ? getPluginRegistryGatewayOwner(owner.registry)
-    : owner.retiredGatewayOwner?.deref();
-}
-
 /** Drop the back-reference only after physical cleanup and all admitted work have settled. */
 export function releasePluginInstanceRegistry(owner: PluginInstanceOwner): void {
   if (!owner.revoked) {
     throw new Error("Cannot release an active plugin instance registry");
   }
-  const gateway = getPluginInstanceGatewayOwner(owner);
-  owner.retiredGatewayOwner = gateway ? new WeakRef(gateway) : undefined;
   owner.registry = undefined;
 }
 
@@ -409,6 +400,23 @@ export function isPluginRecordActive(registry: PluginRegistry, record: PluginRec
   );
 }
 
+/**
+ * A retained scoped registry can outlive one plugin's replacement: the replaced
+ * instance is disposed while the registry itself is never retired. Callers that
+ * cache such a registry must stop reusing it once any loaded plugin it dispatches
+ * can no longer admit calls.
+ */
+export function isPluginRegistryRecordSetAdmitting(registryView: PluginRegistry): boolean {
+  const registry = getPluginRegistryResourceOwner(registryView);
+  return registry.plugins.every(
+    (record) =>
+      !record.enabled ||
+      record.status !== "loaded" ||
+      (!pluginInstanceState.records.get(record)?.revoked &&
+        getPluginInstance(record)?.acceptingCalls !== false),
+  );
+}
+
 export function revokePluginRecord(registry: PluginRegistry, record: PluginRecord): void {
   resolvePluginInstanceOwner(record, registry).revoked = true;
 }
@@ -499,9 +507,9 @@ export function capturePluginLifecycleAuthority(
             registration.instance === owner.instance &&
             owner.instance?.hasActiveCall === true) ||
           (options?.scopedRuntime === true &&
-            registryEpochs.get(registry)?.epoch === undefined &&
-            !retiredRegistries.has(registry) &&
-            registry.plugins.includes(record)))
+            registryEpochs.get(owner.registry)?.epoch === undefined &&
+            !retiredRegistries.has(owner.registry) &&
+            owner.registry.plugins.includes(record)))
       );
     };
     // Mint only from the current owner; retained closures follow legitimate adoption.

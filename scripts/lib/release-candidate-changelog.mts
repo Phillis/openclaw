@@ -4,6 +4,10 @@
 // so this module must stay resolvable without workspace package aliases.
 import { execFileSync, spawnSync } from "node:child_process";
 import {
+  CHANGELOG_ATTRIBUTION_NEXT_STEP,
+  findChangelogAttributionViolations,
+} from "../check-changelog-attributions.mts";
+import {
   dedicatedSectionVersionForTag,
   extractChangelogReleaseSections,
   extractChangelogSection,
@@ -14,7 +18,7 @@ import {
   releaseNotesVersionForTag,
   renderGithubReleaseNotes,
 } from "../render-github-release-notes.mts";
-import { loadChangelogCollection } from "./release-changelog.mjs";
+import { loadChangelogCollection, readReleaseChangelogFiles } from "./release-changelog.mjs";
 
 type StringFields<K extends string> = Record<K, string>;
 
@@ -89,14 +93,21 @@ export function candidateCumulativeShippedPullRequests(changelog: string, label:
   return pullRequests;
 }
 
+function requireString(value: unknown, label: string) {
+  if (typeof value !== "string") {
+    throw new TypeError(`${label} must be a string`);
+  }
+  return value;
+}
+
 export function loadCandidateShippedBaseline(ref: string, rootDir = process.cwd()) {
   const tagRef = `refs/tags/${ref}`;
-  execFileSync("git", ["rev-parse", "--verify", `${tagRef}^{commit}`], {
+  execFileSync("git", ["rev-parse", "--verify", tagRef + "^{commit}"], {
     cwd: rootDir,
     stdio: ["ignore", "ignore", "pipe"],
   });
   const changelog = loadChangelogCollection({ rootDir, ref: tagRef, recordsOnly: true });
-  const version = releaseNotesVersionForTag(ref);
+  const version = requireString(releaseNotesVersionForTag(ref), "release notes version");
   const source = loadReleaseNotesForTag({ rootDir, ref: tagRef, tag: ref, version });
   candidateContributionRecordPullRequests(
     source.record ?? source.section,
@@ -152,14 +163,17 @@ export function validateCandidateChangelogProvenance({
   const dedicatedVersion = dedicatedSectionVersionForTag(tag);
   if (typeof dedicatedVersion === "string" && dedicatedVersion !== version) {
     try {
-      section = extractChangelogSection(changelog, dedicatedVersion);
+      section = requireString(
+        extractChangelogSection(changelog, dedicatedVersion),
+        "changelog section",
+      );
       sectionVersion = dedicatedVersion;
     } catch {
       // No dedicated section; validate the base section.
     }
   }
   if (section === undefined) {
-    section = extractChangelogSection(changelog, version);
+    section = requireString(extractChangelogSection(changelog, version), "changelog section");
   }
   const recordStart = section.search(/\n### Complete contribution record\r?$/m);
   if (recordStart < 0) {
@@ -243,15 +257,35 @@ export function validateCandidateChangelogProvenance({
   };
 }
 
+// Applies pnpm check's changelog-only lints to the candidate's committed changelog
+// artifacts, so a release-notes edit fails here instead of hours into validation.
+function validateCandidateChangelogLints({
+  rootDir,
+  targetSha,
+}: StringFields<"rootDir" | "targetSha">) {
+  const violations = findChangelogAttributionViolations(
+    readReleaseChangelogFiles({ rootDir, ref: targetSha }),
+  );
+  if (violations.length > 0) {
+    throw new Error(
+      `Forbidden changelog thanks attribution (pnpm check:changelog-attributions): ${violations
+        .map((violation) => `${violation.path}:${violation.line} uses Thanks @${violation.handle}`)
+        .join("; ")}. ${CHANGELOG_ATTRIBUTION_NEXT_STEP}`,
+    );
+  }
+}
+
 export function validateCandidateChangelog({
   rootDir,
   repository,
   tag,
   targetSha,
 }: StringFields<"rootDir" | "repository" | "tag" | "targetSha">) {
-  const version = releaseNotesVersionForTag(tag);
+  validateCandidateChangelogLints({ rootDir, targetSha });
+  const version = requireString(releaseNotesVersionForTag(tag), "release notes version");
   const releaseChangelog = loadReleaseNotesForTag({ rootDir, ref: targetSha, tag, version });
   return {
+    releaseNotes: releaseChangelog.section,
     releaseNotesCheck: validateCandidateReleaseNotes({
       changelog: releaseChangelog.section,
       repository,

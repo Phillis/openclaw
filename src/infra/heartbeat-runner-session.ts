@@ -1,20 +1,10 @@
 import { normalizeLowercaseStringOrEmpty } from "@openclaw/normalization-core/string-coerce";
 import {
-  listActiveEmbeddedRunSessionIds,
-  listActiveEmbeddedRunSessionKeys,
-} from "../agents/embedded-agent-runner/active-run-projections.js";
-import { discoverRestartRecoveryStoreTargets } from "../agents/main-session-recovery/main-session-restart-recovery-shared.js";
-import {
   canonicalizeMainSessionAlias,
   resolveAgentMainSessionKey,
 } from "../config/sessions/main-session.js";
 import { resolveSessionStorePathCore } from "../config/sessions/paths.js";
-import {
-  applySessionEntryReplacements,
-  loadSessionEntry,
-  patchSessionEntryCore,
-  type SessionEntryReplacement,
-} from "../config/sessions/session-accessor.js";
+import { patchSessionEntryCore } from "../config/sessions/session-accessor.js";
 import { readSessionEntryInWorker } from "../config/sessions/session-entry-read-runtime.js";
 import type { SessionEntry } from "../config/sessions/types.js";
 import type { OpenClawConfig } from "../config/types.openclaw.js";
@@ -26,102 +16,6 @@ import {
 } from "../routing/session-key.js";
 import { resolveMainScopedEventSessionKey } from "./event-session-routing.js";
 import type { HeartbeatConfig } from "./heartbeat-config.js";
-import { heartbeatLog } from "./heartbeat-log.js";
-
-/** Fork helper: trim + deduplicate a string iterable into a Set (inlined from the pre-9.7 shared module). */
-function normalizeStringSet(values: Iterable<string> | undefined): Set<string> {
-  const normalized = new Set<string>();
-  for (const value of values ?? []) {
-    const trimmed = value.trim();
-    if (trimmed) {
-      normalized.add(trimmed);
-    }
-  }
-  return normalized;
-}
-
-/** Fork helper: true when an embedded run still owns the session (inlined from the pre-9.7 shared module). */
-function hasCurrentProcessOwner(params: {
-  activeSessionIds: Set<string>;
-  activeSessionKeys: Set<string>;
-  entry: { sessionId: string };
-  sessionKey: string;
-}): boolean {
-  if (params.activeSessionIds.has(params.entry.sessionId)) {
-    return true;
-  }
-  return params.activeSessionIds.size === 0 && params.activeSessionKeys.has(params.sessionKey);
-}
-
-/** Reason recorded on isolated heartbeat rows a previous gateway lifecycle killed. */
-const HEARTBEAT_RESTART_INTERRUPTED_REASON =
-  "heartbeat run interrupted because the gateway restarted";
-
-/**
- * Boot-time reconcile for isolated heartbeat runs the previous gateway
- * lifecycle killed. Isolated heartbeat sessions are deliberately excluded from
- * main-session restart recovery, and their window rows are otherwise finalized
- * only by in-process terminal settlement — so a restart leaves them `running`
- * forever. Mark the owner-exact set (entries carrying the
- * heartbeatIsolatedBaseSessionKey marker) failed at boot, when no in-process
- * run can own them, mirroring the cron receipt's interrupted fact. Bookkeeping
- * only: no resume, no synthetic wake. Never reconcile outside boot — an active
- * embedded run fences its own row out below.
- */
-export async function markStartupOrphanedHeartbeatIsolatedSessions(params: {
-  cfg?: OpenClawConfig;
-  stateDir?: string;
-}): Promise<{ marked: number; skipped: number }> {
-  const result = { marked: 0, skipped: 0 };
-  const activeSessionIds = normalizeStringSet(listActiveEmbeddedRunSessionIds());
-  const activeSessionKeys = normalizeStringSet(listActiveEmbeddedRunSessionKeys());
-  for (const storeTarget of await discoverRestartRecoveryStoreTargets({
-    cfg: params.cfg,
-    stateDir: params.stateDir,
-  })) {
-    const storeResult = await applySessionEntryReplacements<{ marked: number; skipped: number }>({
-      storePath: storeTarget.storePath,
-      requireWriteSuccess: true,
-      update: (entries) => {
-        const replacements: SessionEntryReplacement[] = [];
-        const counts = { marked: 0, skipped: 0 };
-        for (const { sessionKey, entry } of entries) {
-          // Owner-exact: only rows stamped by heartbeat isolation. Main-session
-          // recovery owns every other running row by design.
-          if (!entry.heartbeatIsolatedBaseSessionKey?.trim()) {
-            counts.skipped++;
-            continue;
-          }
-          // 10.6 persisted rows no longer carry "running" as a status literal;
-          // an active-owning row is identified by heartbeat isolation + no
-          // current process owner (checks above). Mark anything left as
-          // failed — a completed row would not be isolated-live here.
-          if (hasCurrentProcessOwner({ activeSessionIds, activeSessionKeys, entry, sessionKey })) {
-            counts.skipped++;
-            continue;
-          }
-          const now = Date.now();
-          entry.status = "failed";
-          entry.abortedLastRun = true;
-          entry.lastRunError = HEARTBEAT_RESTART_INTERRUPTED_REASON;
-          entry.endedAt = now;
-          entry.runtimeMs = Math.max(0, now - (entry.startedAt ?? now));
-          entry.lifecycleRunId = undefined;
-          entry.updatedAt = now;
-          replacements.push({ sessionKey, entry });
-          counts.marked++;
-        }
-        return { result: counts, replacements };
-      },
-    });
-    result.marked += storeResult.marked;
-    result.skipped += storeResult.skipped;
-  }
-  if (result.marked > 0) {
-    heartbeatLog.warn(`marked ${result.marked} restart-killed isolated heartbeat window(s) failed`);
-  }
-  return result;
-}
 
 export function resolveHeartbeatSessionKey(
   cfg: OpenClawConfig,
@@ -240,8 +134,6 @@ function resolveIsolatedHeartbeatSessionKey(params: {
   agentId: string;
   sessionKey: string;
   configuredSessionKey: string;
-  storePath: string;
-  env: NodeJS.ProcessEnv;
   sessionEntry?: { heartbeatIsolatedBaseSessionKey?: string };
 }) {
   const storedBaseSessionKey = params.sessionEntry?.heartbeatIsolatedBaseSessionKey?.trim();
@@ -292,14 +184,14 @@ export type HeartbeatSessionSelection = ResolvedHeartbeatSession & {
 };
 
 /** Selects the execution key and descriptive conversation for an already-resolved event queue. */
-export function resolveHeartbeatSessionSelection(
+export async function resolveHeartbeatSessionSelection(
   cfg: OpenClawConfig,
   agentId: string,
   heartbeat: HeartbeatConfig | undefined,
   session: ResolvedHeartbeatSession,
   isolated: boolean,
   env: NodeJS.ProcessEnv = process.env,
-): HeartbeatSessionSelection {
+): Promise<HeartbeatSessionSelection> {
   if (!isolated) {
     return {
       ...session,
@@ -313,8 +205,6 @@ export function resolveHeartbeatSessionSelection(
     agentId,
     sessionKey: session.sessionKey,
     configuredSessionKey: configured.sessionKey,
-    storePath: session.storePath,
-    env,
     sessionEntry: session.entry,
   });
   return {
@@ -327,7 +217,7 @@ export function resolveHeartbeatSessionSelection(
     conversationEntry:
       isolatedBaseSessionKey === session.sessionKey
         ? session.entry
-        : loadSessionEntry({
+        : await readSessionEntryInWorker({
             agentId,
             storePath: session.storePath,
             sessionKey: isolatedBaseSessionKey,
@@ -359,10 +249,6 @@ export async function restoreHeartbeatUpdatedAt(params: {
 }) {
   const { updatedAt, ...scope } = params;
   if (typeof updatedAt !== "number") {
-    return;
-  }
-  const entry = loadSessionEntry(scope);
-  if (!entry || entry.updatedAt === Math.max(entry.updatedAt ?? 0, updatedAt)) {
     return;
   }
   await patchSessionEntryCore(

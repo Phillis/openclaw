@@ -12,14 +12,6 @@ import { createSubsystemLogger } from "../logging/subsystem.js";
 import { isIncognitoSessionKey, parseAgentSessionKey } from "../routing/session-key.js";
 import { DEFAULT_WS_SLOW_MS, getGatewayWsLogStyle } from "./ws-logging.js";
 
-// Deliberate long-poll methods (agent.wait, agent.waitDecision, ...) hold the
-// request open well past DEFAULT_WS_SLOW_MS by design, so their response
-// duration is expected rather than a slow-response signal.
-const WS_LONG_POLL_METHOD_RE = /\.wait(?:Decision|Answer|Upgrade)?$/;
-
-/**
- * WebSocket logging helpers for gateway request, response, and event traffic.
- */
 const LOG_VALUE_LIMIT = 240;
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const WS_LOG_REDACT_OPTIONS = {
@@ -65,7 +57,7 @@ export function summarizeSessionListForWsLog(input: unknown): Record<string, unk
   const params = isRecord(input) ? input : {};
   return {
     source: SESSION_LIST_SOURCES.find((source) => source === params.source) ?? "unspecified",
-    rowMode: params.rowMode === "compact" ? "compact" : "full",
+    rowMode: ["compact", "dashboard", "sidebar"].find((mode) => mode === params.rowMode) ?? "full",
     limit:
       typeof params.limit === "number" && Number.isSafeInteger(params.limit) && params.limit > 0
         ? params.limit
@@ -246,8 +238,8 @@ export function summarizeAgentEventForWsLog(payload: unknown): Record<string, un
 
   if (stream === "assistant") {
     const text = readStringValue(data.text);
-    if (text?.trimStart()) {
-      extra.text = compactPreview(text);
+    if (text !== undefined) {
+      extra.textChars = text.length;
     }
     const mediaCount = resolveSendableOutboundReplyParts({
       mediaUrls: Array.isArray(data.mediaUrls) ? data.mediaUrls : undefined,
@@ -269,8 +261,8 @@ export function summarizeAgentEventForWsLog(payload: unknown): Record<string, un
       extra.call = shortId(toolCallId);
     }
     const meta = readStringValue(data.meta);
-    if (meta?.trim()) {
-      extra.meta = meta;
+    if (meta !== undefined) {
+      extra.metaChars = meta.length;
     }
     if (typeof data.isError === "boolean") {
       extra.err = data.isError;
@@ -329,7 +321,6 @@ export function logWs(
   const verbose = isVerbose();
   const compact = verbose && (style === "compact" || style === "auto");
   const ok = typeof meta?.ok === "boolean" ? meta.ok : undefined;
-  const method = typeof meta?.method === "string" ? meta.method : undefined;
   if (!verbose) {
     if (kind === "parse-error") {
       const errorMsg = typeof meta?.error === "string" ? formatForLog(meta.error) : undefined;
@@ -344,22 +335,18 @@ export function logWs(
       );
       return;
     }
-    if (
-      direction !== "out" ||
-      kind !== "res" ||
-      !(
-        ok === false ||
-        (typeof durationMs === "number" &&
-          durationMs >= DEFAULT_WS_SLOW_MS &&
-          !(method !== undefined && WS_LONG_POLL_METHOD_RE.test(method) && ok === true)) ||
-        (meta?.method === "sessions.list" &&
-          typeof meta?.bytes === "number" &&
-          meta.bytes >= 200 * 1024)
-      )
-    ) {
+    if (direction !== "out" || kind !== "res") {
       return;
     }
   } else if (compact && kind === "req" && direction === "in" && connId && id) {
+    return;
+  }
+
+  const level =
+    !verbose && ok === true && !(typeof durationMs === "number" && durationMs >= DEFAULT_WS_SLOW_MS)
+      ? "debug"
+      : "info";
+  if (!wsLog.isEnabled(level)) {
     return;
   }
 
@@ -385,7 +372,7 @@ export function logWs(
     trailing.push(`${chalk.dim("id")}=${chalk.gray(shortId(id))}`);
   }
 
-  wsLog.info(
+  wsLog[level](
     [
       `${arrowColor(arrow)} ${chalk.bold(kind)}`,
       kind === "res" && ok !== undefined

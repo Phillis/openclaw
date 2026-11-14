@@ -1,18 +1,11 @@
 import { createServer } from "node:http";
-import type { ChatCompletionChunk } from "openai/resources/chat/completions.js";
 import { describe, expect, it, vi } from "vitest";
 import { configureAiTransportHost, getAiTransportHost } from "../host.js";
 import type { OpenAICompletionsOptions } from "../provider-options.js";
-import type { Context, Model } from "../types.js";
-import { processCompletionsStream } from "./openai-completions-stream.js";
+import type { Context, Model, SimpleStreamOptions } from "../types.js";
+import type { FirstStreamEventInternalOptions } from "../utils/stream-first-event-timeout.js";
 import { createOpenAICompletionsTransportStreamFn } from "./openai-completions-transport.js";
-import {
-  makeCompletionsChunk,
-  createAssistantOutput,
-  createDeepSeekCompletionsModel,
-  makeCompletionsModel,
-  neverYieldsStream,
-} from "./openai-completions.test-support.js";
+import { makeCompletionsChunk, makeCompletionsModel } from "./openai-completions.test-support.js";
 import { buildOpenAISdkRequestOptions } from "./openai-transport-params.js";
 
 async function captureTransportRequest(
@@ -58,14 +51,6 @@ describe("openai completions transport", () => {
   it.each([
     {
       modelId: "gpt-6-astra",
-      endpoint: "official OpenAI",
-      baseUrl: "https://api.openai.com/v1",
-      path: "/v1/responses",
-      toolChoice: { type: "function", name: "read" },
-      responsesEffort: "high",
-    },
-    {
-      modelId: "gpt-5.2",
       endpoint: "official OpenAI",
       baseUrl: "https://api.openai.com/v1",
       path: "/v1/responses",
@@ -337,28 +322,57 @@ describe("openai completions transport", () => {
   });
 
   it("fails OpenAI completions streams when headers arrive but no first event follows", async () => {
+    const previousHost = getAiTransportHost();
+    const responseReady = Promise.withResolvers<void>();
+    const requestAborted = vi.fn();
+    let closeBody: (() => void) | undefined;
+    configureAiTransportHost({
+      ...previousHost,
+      buildModelFetch: () => async (_input, init) => {
+        init?.signal?.addEventListener("abort", requestAborted, { once: true });
+        return new Response(
+          new ReadableStream({
+            start(controller) {
+              closeBody = () => controller.close();
+            },
+            cancel() {
+              closeBody = undefined;
+            },
+          }),
+          { headers: { "content-type": "text/event-stream" } },
+        );
+      },
+    });
     vi.useFakeTimers();
     try {
-      const model = createDeepSeekCompletionsModel();
-      const abortFirstEventStream = vi.fn();
       const onFirstEventTimeout = vi.fn();
-      const resultPromise = processCompletionsStream(
-        neverYieldsStream() as AsyncIterable<ChatCompletionChunk>,
-        createAssistantOutput(model),
-        model,
-        { push: vi.fn() },
-        { firstEventTimeoutMs: 5, abortFirstEventStream, onFirstEventTimeout },
+      const options: SimpleStreamOptions & FirstStreamEventInternalOptions = {
+        apiKey: "test-key",
+        firstEventTimeoutMs: 5,
+        onFirstEventTimeout,
+        onResponse: () => responseReady.resolve(),
+      };
+      const stream = createOpenAICompletionsTransportStreamFn()(
+        makeCompletionsModel(),
+        { messages: [{ role: "user", content: "hello", timestamp: 1 }] },
+        options,
       );
-      const rejection = expect(resultPromise).rejects.toThrow(
+      if (stream instanceof Promise) {
+        throw new Error("OpenAI Chat transport must return its event stream synchronously");
+      }
+
+      await responseReady.promise;
+      await vi.advanceTimersByTimeAsync(5);
+      const result = await stream.result();
+      expect(result.stopReason).toBe("error");
+      expect(result.errorMessage).toMatch(
         /did not deliver a first SSE event within 5ms after streaming headers/,
       );
-
-      await vi.advanceTimersByTimeAsync(5);
-      await rejection;
-      expect(abortFirstEventStream).toHaveBeenCalledTimes(1);
-      expect(abortFirstEventStream.mock.calls[0]?.[0]).toBeInstanceOf(Error);
-      expect(onFirstEventTimeout).toHaveBeenCalledWith(abortFirstEventStream.mock.calls[0]?.[0]);
+      expect(requestAborted).toHaveBeenCalledTimes(1);
+      expect(onFirstEventTimeout).toHaveBeenCalledExactlyOnceWith(expect.any(Error));
     } finally {
+      closeBody?.();
+      configureAiTransportHost(previousHost);
       vi.useRealTimers();
     }
   });
@@ -393,172 +407,5 @@ describe("openai completions transport", () => {
     expect(request.headers.get("api-key")).toBe("azure-key");
     expect(request.headers.get("x-tenant")).toBe("acme");
     expect(request.headers.has("api-version")).toBe(false);
-  });
-
-  it("preserves configured query params without moving non-Azure headers", async () => {
-    const request = await captureTransportRequest(
-      makeCompletionsModel({
-        id: "proxy-model",
-        name: "Proxy Model",
-        provider: "custom-proxy",
-        baseUrl: "https://proxy.example.com/v1?tenant=acme",
-        headers: {
-          "api-version": "proxy-header",
-          "X-Tenant": "acme",
-        },
-        reasoning: false,
-        contextWindow: 128000,
-        maxTokens: 4096,
-      }),
-    );
-    const url = new URL(request.url);
-
-    expect(url.origin + url.pathname).toBe("https://proxy.example.com/v1/chat/completions");
-    expect(Object.fromEntries(url.searchParams)).toEqual({ tenant: "acme" });
-    expect(request.headers.get("api-version")).toBe("proxy-header");
-    expect(request.headers.get("x-tenant")).toBe("acme");
-  });
-
-  it("re-requests a finish-less managed stream once with an identical body", async () => {
-    const capturedBodies: string[] = [];
-    const server = createServer((req, res) => {
-      let body = "";
-      req.setEncoding("utf8");
-      req.on("data", (chunk) => {
-        body += chunk;
-      });
-      req.on("end", () => {
-        capturedBodies.push(body);
-        res.writeHead(200, {
-          "content-type": "text/event-stream; charset=utf-8",
-          "cache-control": "no-cache",
-          connection: "keep-alive",
-        });
-        if (capturedBodies.length === 1) {
-          // Attempt 1: stream text, then die with no finish_reason and no [DONE].
-          res.write(`data: ${JSON.stringify(makeCompletionsChunk({ content: "dropped" }))}\n\n`);
-          res.end();
-          return;
-        }
-        res.write(`data: ${JSON.stringify(makeCompletionsChunk({ content: "final answer" }))}\n\n`);
-        res.write(`data: ${JSON.stringify(makeCompletionsChunk({}, "stop"))}\n\n`);
-        res.write("data: [DONE]\n\n");
-        res.end();
-      });
-    });
-
-    await new Promise<void>((resolve) => {
-      server.listen(0, "127.0.0.1", resolve);
-    });
-    try {
-      const address = server.address();
-      if (!address || typeof address === "string") {
-        throw new Error("Missing loopback server address");
-      }
-      const model = makeCompletionsModel({
-        id: "gpt-5.6-luna",
-        name: "GPT-5.6 Luna",
-        baseUrl: `http://127.0.0.1:${address.port}/v1`,
-        reasoning: false,
-      });
-      const stream = createOpenAICompletionsTransportStreamFn()(
-        model,
-        {
-          systemPrompt: "system",
-          messages: [{ role: "user", content: "Reply OK", timestamp: Date.now() }],
-          tools: [],
-        } as never,
-        { apiKey: "test-key" } as never,
-      );
-
-      let terminal: string | undefined;
-      const doneMessage: { content?: Array<{ type?: string; text?: string }> } = {};
-      for await (const event of stream as AsyncIterable<{
-        type: string;
-        message?: { content?: Array<{ type?: string; text?: string }> };
-      }>) {
-        if (event.type === "done") {
-          terminal = "done";
-          if (event.message) {
-            Object.assign(doneMessage, event.message);
-          }
-        }
-        if (event.type === "error") {
-          terminal = "error";
-        }
-      }
-
-      expect(capturedBodies).toHaveLength(2);
-      expect(capturedBodies[0]).toBe(capturedBodies[1]);
-      expect(terminal).toBe("done");
-      expect(
-        (doneMessage.content ?? [])
-          .filter((block) => block.type === "text")
-          .map((block) => block.text),
-      ).toEqual(["final answer"]);
-    } finally {
-      await new Promise<void>((resolve, reject) => {
-        server.close((error) => (error ? reject(error) : resolve()));
-      });
-    }
-  });
-
-  it("fails with a single error without a third request when the managed retry also ends finish-less", async () => {
-    let requests = 0;
-    const server = createServer((req, res) => {
-      req.resume();
-      req.on("end", () => {
-        requests += 1;
-        res.writeHead(200, {
-          "content-type": "text/event-stream; charset=utf-8",
-          "cache-control": "no-cache",
-          connection: "keep-alive",
-        });
-        res.write(`data: ${JSON.stringify(makeCompletionsChunk({ content: "partial" }))}\n\n`);
-        res.end();
-      });
-    });
-
-    await new Promise<void>((resolve) => {
-      server.listen(0, "127.0.0.1", resolve);
-    });
-    try {
-      const address = server.address();
-      if (!address || typeof address === "string") {
-        throw new Error("Missing loopback server address");
-      }
-      const model = makeCompletionsModel({
-        id: "gpt-5.6-luna",
-        name: "GPT-5.6 Luna",
-        baseUrl: `http://127.0.0.1:${address.port}/v1`,
-        reasoning: false,
-      });
-      const stream = createOpenAICompletionsTransportStreamFn()(
-        model,
-        {
-          systemPrompt: "system",
-          messages: [{ role: "user", content: "Reply OK", timestamp: Date.now() }],
-          tools: [],
-        } as never,
-        { apiKey: "test-key" } as never,
-      );
-
-      let errorEvents = 0;
-      for await (const event of stream as AsyncIterable<{ type: string }>) {
-        if (event.type === "error") {
-          errorEvents += 1;
-        }
-      }
-      const result = await (await stream).result();
-
-      expect(requests).toBe(2);
-      expect(errorEvents).toBe(1);
-      expect(result.stopReason).toBe("error");
-      expect(result.errorMessage).toContain("Stream ended without finish_reason");
-    } finally {
-      await new Promise<void>((resolve, reject) => {
-        server.close((error) => (error ? reject(error) : resolve()));
-      });
-    }
   });
 });

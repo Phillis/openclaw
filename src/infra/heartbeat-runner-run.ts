@@ -6,20 +6,21 @@ import {
   resolveReplyOperationAgentTurn,
   type ReplyOperationRunState,
 } from "../auto-reply/reply/reply-operation-run-state.js";
-import { resolveActiveReplyRunOwnerForSignal } from "../auto-reply/reply/reply-run-registry.state.js";
 import { withReplySystemEventContext } from "../auto-reply/reply/system-event-session-key.js";
 import type { MsgContext } from "../auto-reply/templating.js";
+import type { SessionSourceAssertion } from "../config/sessions/session-source-authority.js";
+import { withSessionTranscriptWriteAssertion } from "../config/sessions/transcript-write-context.js";
+import { parseSessionDeliveryRoute } from "../routing/session-key.js";
+import { INTERNAL_MESSAGE_CHANNEL } from "../utils/message-channel.js";
 import { formatErrorMessage } from "./errors.js";
 import { execRequestAbortSignal, readExecRequestOwners } from "./exec-request-context.js";
 import { resolveHeartbeatTimeoutOverrideSeconds } from "./heartbeat-config.js";
 import { createHeartbeatDispatch, deliverHeartbeatDispatch } from "./heartbeat-dispatch.js";
 import { emitHeartbeatEvent, resolveIndicatorType } from "./heartbeat-events.js";
 import { heartbeatLog } from "./heartbeat-log.js";
-import { hasHeartbeatOutcomeForRun } from "./heartbeat-outcome-store.js";
 import {
   isHeartbeatTypingEnabled,
   resolveHeartbeatChannelPlugin,
-  resolveHeartbeatTurnReceiptRequired,
   resolveHeartbeatTypingIntervalSeconds,
 } from "./heartbeat-runner-config.js";
 import {
@@ -33,11 +34,6 @@ import {
   HEARTBEAT_SKIP_NO_PENDING_EVENT,
   type HeartbeatRunResult,
 } from "./heartbeat-wake.js";
-import {
-  armHeartbeatZeroTranscriptWatchdog,
-  HEARTBEAT_ZERO_TRANSCRIPT_KILL_REASON,
-  resolveHeartbeatZeroTranscriptProbeDefaults,
-} from "./heartbeat-zero-transcript-watchdog.js";
 import { markSessionEventWakeWorkStarted } from "./session-event-wake.js";
 import { resolveSystemEventQueueKey } from "./system-event-ownership.js";
 import {
@@ -45,117 +41,6 @@ import {
   peekSystemEventEntries,
   type SystemEvent,
 } from "./system-events.js";
-
-/** W2: the definitive local reason for a completed beat with no disk evidence of work. */
-export const HEARTBEAT_TURN_RECEIPT_MISSING_REASON = "turn-receipt-missing";
-
-type HeartbeatTurnReceiptScope = {
-  receiptRequired: boolean;
-  agentId: string;
-  storePath: string;
-  /** Base/policy session key the heartbeat outcome store rows are keyed by. */
-  sessionKey: string;
-  runSessionKey: string;
-  startedAt: number;
-  sawHeartbeatToolResponse: boolean;
-  deps?: HeartbeatRunOptions["deps"];
-  channel?: string;
-  accountId?: string;
-  useIndicator: boolean;
-};
-
-/**
- * W2 disk-evidence probe for one completed beat. Evidence is ANY of:
- * (a) a persisted heartbeat outcome row for this run (run_session_key match,
- * occurred_at >= run start), (b) at least one transcript event for the run
- * session since run start (the P0-2 probe; the deps seam keeps tests
- * deterministic), or (c) an explicit heartbeat tool response. Probe failures
- * are UNKNOWN evidence — never a definitive miss (the P0-2 watchdog's
- * probe-failure semantics): fail open and keep the beat's result rather than
- * failing runs on observer breakage.
- */
-async function hasHeartbeatTurnReceiptEvidence(scope: HeartbeatTurnReceiptScope): Promise<boolean> {
-  try {
-    if (scope.sawHeartbeatToolResponse) {
-      return true;
-    }
-    const injectedOutcomeProbe = scope.deps?.hasHeartbeatRunOutcome;
-    const hasOutcome = injectedOutcomeProbe
-      ? await Promise.resolve(
-          injectedOutcomeProbe({
-            agentId: scope.agentId,
-            storePath: scope.storePath,
-            sessionKey: scope.sessionKey,
-            runSessionKey: scope.runSessionKey,
-            sinceMs: scope.startedAt,
-          }),
-        )
-      : hasHeartbeatOutcomeForRun({
-          agentId: scope.agentId,
-          storePath: scope.storePath,
-          sessionKey: scope.sessionKey,
-          runSessionKey: scope.runSessionKey,
-          minOccurredAt: scope.startedAt,
-        });
-    if (hasOutcome) {
-      return true;
-    }
-    const countTranscriptEvents = resolveHeartbeatZeroTranscriptProbeDefaults({
-      deps: scope.deps,
-    }).countTranscriptEvents;
-    const events = await Promise.resolve(
-      countTranscriptEvents({
-        agentId: scope.agentId,
-        storePath: scope.storePath,
-        sessionKey: scope.runSessionKey,
-        sinceMs: scope.startedAt,
-      }),
-    );
-    return events > 0;
-  } catch (error) {
-    heartbeatLog.warn("heartbeat: turn-receipt evidence probe failed", {
-      agentId: scope.agentId,
-      runSessionKey: scope.runSessionKey,
-      error: error instanceof Error ? error.message : String(error),
-    });
-    return true;
-  }
-}
-
-/**
- * W2 turn-receipt enforcement: when enabled, a `ran` beat result requires
- * disk evidence of the beat's work. A quiet beat with NO evidence is the
- * 3x-confirmed dropped step: its result becomes a definitive LOCAL failure
- * (circuit-neutral — failureKind local_kill, never a provider failover
- * reason) so the cron retry re-runs the beat and the receipt error_text
- * carries the missing-receipt reason (P0-1 composition). Non-ran results
- * pass through untouched; enforcement off is a no-op.
- */
-async function enforceHeartbeatTurnReceiptResult(
-  result: HeartbeatRunResult,
-  scope: HeartbeatTurnReceiptScope,
-): Promise<HeartbeatRunResult> {
-  if (result.status !== "ran" || !scope.receiptRequired) {
-    return result;
-  }
-  if (await hasHeartbeatTurnReceiptEvidence(scope)) {
-    return result;
-  }
-  const reason = HEARTBEAT_TURN_RECEIPT_MISSING_REASON;
-  emitHeartbeatEvent({
-    status: "failed",
-    reason,
-    durationMs: Date.now() - scope.startedAt,
-    channel: scope.channel,
-    accountId: scope.accountId,
-    indicatorType: scope.useIndicator ? resolveIndicatorType("failed") : undefined,
-  });
-  heartbeatLog.warn(`heartbeat failed: ${reason}`, {
-    agentId: scope.agentId,
-    runSessionKey: scope.runSessionKey,
-  });
-  return { status: "failed", reason, failureKind: "local_kill" };
-}
 
 export async function runHeartbeatOnce(opts: HeartbeatRunOptions): Promise<HeartbeatRunResult> {
   const wake = await resolveHeartbeatWakeStage(opts);
@@ -170,7 +55,6 @@ export async function runHeartbeatOnce(opts: HeartbeatRunOptions): Promise<Heart
   }
   const { cfg, agentId, heartbeat, startedAt } = wake;
   const { delivery, visibility, sender, runSessionKey, suppressOriginatingContext } = prepared;
-  const { storePath, sessionKey, outboundPolicySessionKey } = prepared;
   if (!visibility.showAlerts && !visibility.showOk && !visibility.useIndicator) {
     emitHeartbeatEvent({
       status: "skipped",
@@ -181,6 +65,18 @@ export async function runHeartbeatOnce(opts: HeartbeatRunOptions): Promise<Heart
     });
     return { status: "skipped", reason: "alerts-disabled" };
   }
+  // Message tools infer external destinations from encoded session routes.
+  const sourceRoute = parseSessionDeliveryRoute(runSessionKey);
+  const internalSource =
+    prepared.run.kind === "shared" &&
+    delivery.channel === "none" &&
+    (!sourceRoute || sourceRoute.channel === INTERNAL_MESSAGE_CHANNEL)
+      ? prepared.internalProjection
+      : undefined;
+  const sourceScope = internalSource
+    ? { agentId, storePath: prepared.storePath, ...internalSource }
+    : undefined;
+  let releaseSource: (() => void) | undefined;
   const policy = createHeartbeatDispatch(opts, wake, prepared);
   const state: ReplyOperationRunState = {
     heartbeat: policy,
@@ -238,79 +134,92 @@ export async function runHeartbeatOnce(opts: HeartbeatRunOptions): Promise<Heart
           log: heartbeatLog,
         })
       : undefined;
-  const watchdog = armHeartbeatZeroTranscriptWatchdog({
-    cfg,
-    agentId,
-    storePath: prepared.storePath,
-    sessionKey: prepared.runSessionKey,
-    startedAt,
-    ...resolveHeartbeatZeroTranscriptProbeDefaults({ cfg, deps: opts.deps }),
-    kill: () => {
-      // Scoped definitive local cancel (P0-2): the recorded run owner is the
-      // sanctioned lever; the signal-mapped owner covers the pre-record window.
-      const owner = state.agentTurnOwner;
-      if (owner) {
-        return owner.abortByUser();
-      }
-      const viaSignal = signal ? resolveActiveReplyRunOwnerForSignal(signal) : undefined;
-      return viaSignal ? viaSignal.abort() : false;
-    },
-    killSettleGraceMs: 0,
-    log: heartbeatLog,
-  });
-  const settleTurnReceiptEnforcedResult = async (
-    result: HeartbeatRunResult,
-  ): Promise<HeartbeatRunResult> =>
-    enforceHeartbeatTurnReceiptResult(result, {
-      receiptRequired: resolveHeartbeatTurnReceiptRequired(cfg),
-      agentId,
-      storePath,
-      sessionKey: outboundPolicySessionKey ?? sessionKey,
-      runSessionKey,
-      startedAt,
-      sawHeartbeatToolResponse: policy.sawHeartbeatToolResponse === true,
-      deps: opts.deps,
-      channel,
-      accountId: delivery.accountId,
-      useIndicator: visibility.useIndicator,
-    });
   try {
-    const dispatchPromise = (async () => {
-      const { dispatchInboundMessageWithRoutedChannelDispatcher } =
-        await import("../auto-reply/dispatch.js");
-      await typing?.onReplyStart();
-      signal?.throwIfAborted();
-      const heartbeatContext = {
-        Body: appendCronStyleCurrentTimeLine(prepared.prompt, cfg, startedAt),
-        From: sender,
-        To: !suppressOriginatingContext ? delivery.to : undefined,
-        OriginatingChannel: !suppressOriginatingContext ? channel : undefined,
-        OriginatingTo: !suppressOriginatingContext ? delivery.to : undefined,
-        AccountId: delivery.accountId,
-        ChatType: delivery.chatType,
-        MessageThreadId: delivery.threadId,
-        InternalTurnSource: prepared.hasExecCompletion
+    let assertSourceCurrent: SessionSourceAssertion | undefined;
+    if (sourceScope) {
+      const { prepareSessionMutationFacts } =
+        await import("../gateway/session-sharing-preparation.js");
+      const facts = await prepareSessionMutationFacts({
+        cfg,
+        agentId,
+        sessionKey: sourceScope.sessionKey,
+      });
+      releaseSource = facts.release;
+      const refuse = (): never => {
+        throw new Error("heartbeat source generation changed before reply admission");
+      };
+      const assertGeneration = () => {
+        const { target } = facts.readCurrent(cfg);
+        if (
+          target.storePath !== sourceScope.storePath ||
+          target.canonicalKey !== sourceScope.sessionKey ||
+          target.entry.sessionId !== sourceScope.sessionId ||
+          target.entry.lifecycleRevision !== sourceScope.lifecycleRevision
+        ) {
+          refuse();
+        }
+      };
+      assertGeneration();
+      const { captureSessionEntrySourceAssertion } =
+        await import("../config/sessions/session-entry-source-authority.js");
+      assertSourceCurrent = captureSessionEntrySourceAssertion({
+        scope: sourceScope,
+        readSource: facts.readCurrent(cfg).target.readSource,
+        expected: sourceScope,
+        fields: ["sessionId", "lifecycleRevision"],
+        assertCurrent: assertGeneration,
+        assertHostCurrent: assertGeneration,
+        refuse,
+      });
+    }
+    const { dispatchInboundMessageWithRoutedChannelDispatcher } =
+      await import("../auto-reply/dispatch.js");
+    await typing?.onReplyStart();
+    signal?.throwIfAborted();
+    const heartbeatContext = {
+      Body: appendCronStyleCurrentTimeLine(prepared.prompt, cfg, startedAt),
+      From: sender,
+      To: !suppressOriginatingContext ? delivery.to : undefined,
+      OriginatingChannel: !suppressOriginatingContext ? channel : undefined,
+      OriginatingTo: !suppressOriginatingContext ? delivery.to : undefined,
+      AccountId: delivery.accountId,
+      ChatType: delivery.chatType,
+      MessageThreadId: delivery.threadId,
+      // Internal delivery records have no external route. Carry the admitted
+      // WebChat source into prompts and tools instead of the heartbeat placeholder.
+      ...(internalSource
+        ? {
+            Provider: INTERNAL_MESSAGE_CHANNEL,
+            Surface: INTERNAL_MESSAGE_CHANNEL,
+            OriginatingChannel: INTERNAL_MESSAGE_CHANNEL,
+            OriginatingTo: internalSource.sessionKey,
+            To: internalSource.sessionKey,
+            ChatType: "direct",
+          }
+        : {}),
+      InternalTurnSource: prepared.hasExecCompletion
+        ? "exec"
+        : prepared.hasCronEvents
+          ? "cron"
+          : "heartbeat",
+      InputProvenance: {
+        kind: "internal_system",
+        sourceTool: prepared.hasExecCompletion
           ? "exec"
           : prepared.hasCronEvents
             ? "cron"
-            : "heartbeat",
-        InputProvenance: {
-          kind: "internal_system",
-          sourceTool: prepared.hasExecCompletion
-            ? "exec"
-            : prepared.hasCronEvents
-              ? "cron"
-              : opts.intent === "scheduled" ||
-                  !wake.wakeSource ||
-                  wake.wakeSource === "interval" ||
-                  wake.wakeSource === "manual"
-                ? "heartbeat"
-                : wake.wakeSource,
-        },
-        SessionKey: runSessionKey,
-        AgentId: agentId,
-      } satisfies MsgContext;
-      await dispatchInboundMessageWithRoutedChannelDispatcher({
+            : opts.intent === "scheduled" ||
+                !wake.wakeSource ||
+                wake.wakeSource === "interval" ||
+                wake.wakeSource === "manual"
+              ? "heartbeat"
+              : wake.wakeSource,
+      },
+      SessionKey: runSessionKey,
+      AgentId: agentId,
+    } satisfies MsgContext;
+    const dispatch = () =>
+      dispatchInboundMessageWithRoutedChannelDispatcher({
         cfg,
         ctx: heartbeatContext,
         replyResolver: opts.deps?.getReplyFromConfig,
@@ -319,6 +228,7 @@ export async function runHeartbeatOnce(opts: HeartbeatRunOptions): Promise<Heart
           {
             isHeartbeat: true,
             useHeartbeatFailureCopy: prepared.useHeartbeatFailureCopy,
+            requireExplicitMessageTarget: !internalSource,
             // Isolated heartbeats mint a fresh session ID per run, so nothing later
             // reuses this run's bundle MCP runtime; retire it at settlement.
             ...(prepared.run.kind === "isolated" ? { cleanupBundleMcpOnRunEnd: true } : {}),
@@ -373,6 +283,7 @@ export async function runHeartbeatOnce(opts: HeartbeatRunOptions): Promise<Heart
           },
           {
             sessionKey: prepared.inspectsRunQueue ? prepared.sessionKey : runSessionKey,
+            heartbeatEventQueueSessionKey: eventQueueKey,
             execRequestOwners,
             events: prepared.inspectsRunQueue ? prepared.genericEvents : [],
             deferredEventIds: [...deferredGenericIds, ...ordinaryGenericIds].filter(
@@ -397,30 +308,12 @@ export async function runHeartbeatOnce(opts: HeartbeatRunOptions): Promise<Heart
             ),
         },
       });
-    })();
-    if (watchdog) {
-      const outcome = await watchdog.race(dispatchPromise);
-      if (outcome === "watchdog_kill") {
-        // The kill is authoritative: a later cancelled settlement must never
-        // author a skipped outcome that hides the wedge and skips the retry.
-        policy.watchdogKillAuthoritative = true;
-        const reason = HEARTBEAT_ZERO_TRANSCRIPT_KILL_REASON;
-        emitHeartbeatEvent({
-          status: "failed",
-          reason,
-          durationMs: Date.now() - startedAt,
-          channel,
-          accountId: delivery.accountId,
-          indicatorType: visibility.useIndicator ? resolveIndicatorType("failed") : undefined,
-        });
-        heartbeatLog.error(`heartbeat failed: ${reason}`, { reason });
-        return { status: "failed", reason, failureKind: "local_kill" };
-      }
-    }
-    await dispatchPromise;
+    await (sourceScope && assertSourceCurrent
+      ? withSessionTranscriptWriteAssertion(sourceScope, assertSourceCurrent, dispatch)
+      : dispatch());
     const settled = settledResult();
     if (settled) {
-      return await settleTurnReceiptEnforcedResult(settled);
+      return settled;
     }
     const execution = resolveReplyOperationAgentTurn(state);
     const reason =
@@ -434,7 +327,7 @@ export async function runHeartbeatOnce(opts: HeartbeatRunOptions): Promise<Heart
   } catch (error) {
     const settled = settledResult();
     if (settled) {
-      return await settleTurnReceiptEnforcedResult(settled);
+      return settled;
     }
     const reason = formatErrorMessage(error);
     emitHeartbeatEvent({
@@ -454,7 +347,7 @@ export async function runHeartbeatOnce(opts: HeartbeatRunOptions): Promise<Heart
     ) {
       consumeSelectedSystemEventEntries(eventQueueKey, admittedGenericEvents);
     }
+    releaseSource?.();
     typing?.onCleanup?.();
-    watchdog?.dispose();
   }
 }
