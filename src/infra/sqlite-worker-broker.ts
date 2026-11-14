@@ -24,6 +24,7 @@ import {
   validateSqliteWorkerDatabaseLocator,
 } from "./sqlite-worker-broker-admission.js";
 import { createSqliteWorkerLifecycle } from "./sqlite-worker-broker-lifecycle.js";
+import { readBrokerLimit, SQLITE_BROKER_MIN_BYTES } from "./sqlite-worker-broker-limits.js";
 import {
   settleSqliteWorkerJob,
   dispatchSqliteWorkerJob,
@@ -64,9 +65,23 @@ import { resolveSqliteBrokerWorkerCount } from "./worker-pool-sizing.js";
 import { trackWorkerRequest, type WorkerRequestObservation } from "./worker-request-diagnostics.js";
 
 const MAX_STORES = 64;
-const MAX_QUEUED_COMMAND_BYTES = 64 * 1024 * 1024;
-export const SQLITE_WORKER_MAX_REQUESTS_PER_WORKER = 128;
-const SQLITE_WORKER_MAX_QUEUED_BYTES = 256 * 1024 * 1024;
+/* RC315: ceilings are env-tunable; see sqlite-worker-broker-limits.ts for the
+ * measured rationale. Defaults are unchanged. */
+const MAX_QUEUED_COMMAND_BYTES = readBrokerLimit(
+  "OPENCLAW_SQLITE_WORKER_MAX_QUEUED_COMMAND_BYTES",
+  64 * 1024 * 1024,
+  SQLITE_BROKER_MIN_BYTES,
+);
+export const SQLITE_WORKER_MAX_REQUESTS_PER_WORKER = readBrokerLimit(
+  "OPENCLAW_SQLITE_WORKER_MAX_REQUESTS_PER_WORKER",
+  128,
+  1,
+);
+const SQLITE_WORKER_MAX_QUEUED_BYTES = readBrokerLimit(
+  "OPENCLAW_SQLITE_WORKER_MAX_QUEUED_BYTES",
+  256 * 1024 * 1024,
+  SQLITE_BROKER_MIN_BYTES,
+);
 
 function waitForSqliteOpen<T>(pending: Promise<T>, signal?: AbortSignal) {
   return racePromiseWithAbortSignal(pending, signal, (aborted) => aborted.reason);
