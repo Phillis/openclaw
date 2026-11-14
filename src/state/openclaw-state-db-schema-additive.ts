@@ -150,7 +150,7 @@ export function ensureAgentDatabaseLeaseSchema(database: EngineConnection): void
  * Loop governor turn-count table. Same-version additive; existing databases
  * stay valid without it and get it lazily on first governed admission write.
  */
-export function ensureLoopGovernorTurnCountsSchema(database: DatabaseSync): void {
+export function ensureLoopGovernorTurnCountsSchema(database: EngineConnection): void {
   database.exec(`
     CREATE TABLE IF NOT EXISTS loop_governor_turn_counts (
       agent_id TEXT NOT NULL,
@@ -168,7 +168,7 @@ export function ensureLoopGovernorTurnCountsSchema(database: DatabaseSync): void
  * companion to loop_governor_turn_counts: only written when byKind budgets are
  * configured, so legacy single-budget deployments keep their exact row shape.
  */
-export function ensureLoopGovernorKindTurnCountsSchema(database: DatabaseSync): void {
+export function ensureLoopGovernorKindTurnCountsSchema(database: EngineConnection): void {
   database.exec(`
     CREATE TABLE IF NOT EXISTS loop_governor_kind_turn_counts (
       agent_id TEXT NOT NULL,

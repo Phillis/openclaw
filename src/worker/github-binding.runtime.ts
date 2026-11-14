@@ -3,6 +3,8 @@ import path from "node:path";
 import { inspectPathPermissions } from "@openclaw/fs-safe/permissions";
 import {
   managedGitHubIdentityEnvironment,
+} from "../agents/github-tool-identity-env.js";
+import {
   removeManagedGitHubProfile,
   writeManagedGitHubProfileFiles,
 } from "../agents/github-tool-identity.js";

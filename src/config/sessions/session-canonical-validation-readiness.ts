@@ -229,7 +229,6 @@ export async function certifySessionCanonicalValidationPending(
                     message.includes("validation admission changed"))
                 ) {
                   staleClaimRetries += 1;
-                  claim = undefined;
                   return await drain();
                 }
                 throw error;

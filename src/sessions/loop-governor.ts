@@ -7,11 +7,11 @@
 // a clean failure instead of a silent hang. Interactive DM turns are never
 // governed. Durable per-(agent, hour) counts live in the shared state DB and
 // survive restarts. Feature is off by default: no config => no-op.
-import type { DatabaseSync } from "node:sqlite";
 import { normalizeOptionalString } from "@openclaw/normalization-core/string-coerce";
 import { getRuntimeConfigSnapshot } from "../config/runtime-snapshot.js";
 import type { OpenClawConfig } from "../config/types.openclaw.js";
 import { executeSqliteQuerySync, getNodeSqliteKysely } from "../infra/kysely-sync.js";
+import type { EngineConnection } from "../infra/sql-connection.js";
 import { enqueueSystemEvent } from "../infra/system-events.js";
 import { createSubsystemLogger } from "../logging/subsystem.js";
 import { isIncognitoSessionKey } from "../shared/incognito-session-key.js";
@@ -39,7 +39,7 @@ const HOUR_MS = 3_600_000;
 
 type LoopGovernorStore = Pick<OpenClawStateKyselyDatabase, "loop_governor_turn_counts">;
 
-const ensuredDatabases = new WeakSet<DatabaseSync>();
+const ensuredDatabases = new WeakSet<object>();
 
 /** Typed rejection surfaced to the supervisor loop on a budget breach. */
 export class LoopGovernorBudgetExceededError extends Error {
@@ -172,7 +172,7 @@ function ensureSchema(options: OpenClawStateDatabaseOptions): void {
 }
 
 function readTurnCount(
-  db: DatabaseSync,
+  db: EngineConnection,
   agentId: string,
   hourBucket: number,
 ): { count: number; alerted: number } {
@@ -189,7 +189,7 @@ function readTurnCount(
 }
 
 function upsertTurnCount(
-  db: DatabaseSync,
+  db: EngineConnection,
   agentId: string,
   hourBucket: number,
   turnCount: number,
@@ -230,7 +230,7 @@ type LoopGovernorKindStore = {
 };
 
 function readKindTurnCount(
-  db: DatabaseSync,
+  db: EngineConnection,
   agentId: string,
   hourBucket: number,
   kind: LoopGovernorSessionKind,
@@ -249,7 +249,7 @@ function readKindTurnCount(
 }
 
 function upsertKindTurnCount(
-  db: DatabaseSync,
+  db: EngineConnection,
   agentId: string,
   hourBucket: number,
   kind: LoopGovernorSessionKind,

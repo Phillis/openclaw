@@ -77,8 +77,6 @@ export type PluginGenerationArtifact = {
   disposeAsync: () => Promise<void>;
 };
 
-export type PluginGenerationArtifact = ReturnType<typeof createPluginGenerationArtifact>;
-
 /** Capture selective entries and whole dependencies without replacing earlier file bytes. */
 export const capturePluginGenerationArtifact = createPluginGenerationCapture(
   createPluginGenerationArtifact,
