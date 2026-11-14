@@ -15,17 +15,20 @@ ck() { # name, command... (exit 0 = pass)
   if [ $rc -eq 0 ]; then PASS=$((PASS+1)); echo "PASS  $name — ${out:0:120}"
   else FAIL=$((FAIL+1)); echo "FAIL  $name (rc=$rc) — ${out:0:200}"; fi
 }
-health() { (cd "$HOME/openclaw" && ./openclaw.mjs gateway call health --timeout 90000 2>/dev/null) | sed -n '/^{/,$p'; }
+healthjson() {
+  (cd "$HOME/openclaw" && ./openclaw.mjs gateway call health --timeout 90000 2>/dev/null) \
+    | sed -n '/^{/,$p'
+}
 
 echo "== 1. Gateway =="
 ck "gateway version (expect 2026.11.3)" bash -c 'cd ~/openclaw && ./openclaw.mjs --version | grep -q "2026.11.3"'
-ck "gateway health rpc ok:true" bash -c "health | grep -q '\"ok\": true'"
+ck "gateway health rpc ok:true" bash -c "$(declare -f healthjson); healthjson | grep -q '\"ok\": true'"
 ck "usage.ledger custom RPC (fork patch)" bash -c 'cd ~/openclaw && ./openclaw.mjs gateway call usage.ledger >/dev/null'
 ck "paired node runtime alive" bash -c 'launchctl print gui/$(id -u)/ai.openclaw.node 2>/dev/null | grep -q "state = running"'
 
 echo "== 2. Plugins (16 expected loaded, 0 failed) =="
-ck "16 plugins loaded, 0 failed" bash -c "health | /usr/bin/python3 -c 'import json,sys; d=json.load(sys.stdin); p=d[\"plugins\"]; print(\"loaded=%d failed=%d\" % (len(p[\"loaded\"]), len(p.get(\"errors\",[])))); sys.exit(0 if len(p[\"loaded\"])>=16 and not p.get(\"errors\") and not p.get(\"unavailable\") else 1)'"
-ck "memory slot = memory-core (config)" bash -c '/usr/bin/python3 -c "import json,os;c=json.load(open(os.path.expanduser(chr(126)+chr(47)+\".openclaw/openclaw.json\")));s=c[\"plugins\"][\"slots\"];print(s);raise SystemExit(0 if s[\"memory\"]==\"memory-core\" else 1)"'
+ck "16 plugins loaded, 0 failed" bash -c "$(declare -f healthjson); healthjson | /usr/bin/python3 ~/openclaw/scripts/verify-plugin-count-20261114.py"
+ck "memory slot = memory-core (config)" /usr/bin/python3 -c 'import json,os;c=json.load(open(os.path.expanduser("~/.openclaw/openclaw.json")));s=c["plugins"]["slots"];print(s);raise SystemExit(0 if s["memory"]=="memory-core" else 1)'
 ck "ewt control plane sqlite live (<30min)" bash -c 'test $(find ~/.openclaw/plugins/ewt-handoff-contracts/control-plane-v2-final.sqlite-wal -mmin -30)'
 ck "ewt bridge serves tools" bash -c 'grep -l "reLogFingerprints\|live-assignment" ~/.openclaw/extensions/ewt-handoff-contracts/dist/store-maintenance/session-cap-guard.js >/dev/null'
 ck "agent schema v27 live" bash -c '/usr/bin/sqlite3 "$HOME/.openclaw/agents/main/agent/openclaw-agent.sqlite" "PRAGMA user_version;" | grep -qx 27'
@@ -54,9 +57,11 @@ echo "== 7. Fork stack compiled into dist =="
 ck "heartbeat turn-receipt" bash -c 'grep -rl "turn-receipt-missing" ~/openclaw/dist/ >/dev/null'
 ck "zero-transcript watchdog" bash -c 'grep -rl "zero-transcript" ~/openclaw/dist/ >/dev/null'
 ck "BUG-018 pre-stream 5xx retry" bash -c 'grep -rl "retryTransientPreStream5xx" ~/openclaw/dist/ >/dev/null'
+ck "mid-stream drop retry" bash -c 'grep -rl "MAX_MIDSTREAM_DROP_RETRIES\|midstream-drop" ~/openclaw/dist/ >/dev/null'
 ck "usage ledger RPC handler" bash -c 'grep -rl "usage.ledger" ~/openclaw/dist/ >/dev/null'
 ck "loop governor compiled" bash -c 'grep -rl "checkLoopGovernorAdmissionForAdmissionScope" ~/openclaw/dist/ >/dev/null'
-ck "session rotation compiled" bash -c 'grep -rl "throwIfRotationArchivedMidQueue" ~/openclaw/dist/ >/dev/null'
+ck "session rotation reason in bundle" bash -c 'grep -rl "session-rotation-changed" ~/openclaw/dist/ >/dev/null'
+ck "openai-responses transport health" bash -c 'grep -rl "OPENCLAW_OPENAI_RESPONSES_TRANSPORT_HEALTH_DISABLED" ~/openclaw/dist/ >/dev/null'
 
 echo
 echo "RESULT: $PASS passed, $FAIL failed"
