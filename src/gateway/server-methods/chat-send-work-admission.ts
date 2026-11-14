@@ -19,6 +19,7 @@ import { withSessionTranscriptSourcePublication } from "../../config/sessions/tr
 import type { SessionEntry } from "../../config/sessions/types.js";
 import { getAgentEventLifecycleGeneration } from "../../infra/agent-events.js";
 import { retireProviderReviewAcknowledgment } from "../../sessions/provider-review.js";
+import { respondKnownChatSendError } from "./chat-send-known-errors.js";
 import {
   isCompetingSessionWorkAdmissionActive,
   interruptSessionWorkAdmissions,
@@ -179,6 +180,13 @@ export function respondChatSendWorkAdmissionFailure(
     readChatSendDedupeResponse(context.dedupe, clientRunId);
   if (aborted) {
     respond(aborted.ok, aborted.payload, aborted.error, { cached: true, runId: clientRunId });
+    return;
+  }
+  // Fork (session.rotation + known admission errors): a rotation-archived entry is
+  // a mid-queue capture across an epoch boundary, not a user-intended stop. The
+  // known-error contract answers it before the generic refusal shape.
+  const knownErrorOutcome = respondKnownChatSendError(error, respond);
+  if (knownErrorOutcome) {
     return;
   }
   respondChatSendAdmissionError(error, respond);
