@@ -1,3 +1,4 @@
+/* oxlint-disable max-lines -- TODO: split this grandfathered oversized file. */
 import crypto from "node:crypto";
 import { asPositiveFiniteNumber } from "@openclaw/normalization-core/number-coercion";
 import {
@@ -116,7 +117,8 @@ const TRANSCRIPT_OUTPUT_READ_BUFFER_TOKENS = 8192;
 /** Compacts session context before a reply or after a completed direct command. */
 export async function runSessionCompactionIfNeeded(params: {
   replyOperation?: ReplyOperation;
-  runId?: string; // fork wc9: turn id for receipts
+  /** Fork wc9: turn id for receipts. */
+  runId?: string;
   pendingUserEntryId?: string;
   compactionRequestBudget?: CompactionRequestBudget;
   cfg: OpenClawConfig;

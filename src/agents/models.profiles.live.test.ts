@@ -1,3 +1,4 @@
+/* oxlint-disable max-lines -- TODO: split this grandfathered oversized file. */
 // Live-sweeps discovered model profiles with optional provider/model filters and probes.
 import { writeSync } from "node:fs";
 import { defaultApiRegistry } from "@openclaw/ai/internal/runtime";
@@ -1347,9 +1348,7 @@ async function completeOkWithRetry(params: {
             timestamp: Date.now(),
           },
         ],
-        ...(params.model.provider === "opencode-go"
-          ? { sessionId: `openclaw-live-model-${params.model.id}` }
-          : {}),
+        ...(params.model.provider === "opencode-go" ? { sessionId: `openclaw-live-model-${params.model.id}` } : {}),
       },
       {
         apiKey: params.apiKey,

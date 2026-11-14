@@ -102,14 +102,16 @@ function findLastSuccessfulToolResultText(
 ): string | undefined {
   for (let index = messagesSnapshot.length - 1; index >= 0; index--) {
     const message = messagesSnapshot[index];
-    if (!message || (message as { role?: unknown }).role !== "toolResult") {
+    // SAFETY: probe view with unknown-typed fields; both reads are typeof-guarded below.
+    const probed = message as { role?: unknown; isError?: unknown; content?: unknown } | null;
+    if (!probed || probed.role !== "toolResult") {
       continue;
     }
-    if ((message as { isError?: unknown }).isError === true) {
+    if (probed.isError === true) {
       continue;
     }
-    // SAFETY: fields are typed unknown in this probe view; the Array.isArray guard below skips any non-array content shape.
-    const content = (message as { content?: unknown }).content;
+    // SAFETY: probe view; the Array.isArray guard below skips any non-array content shape.
+    const content = probed.content;
     if (!Array.isArray(content)) {
       continue;
     }

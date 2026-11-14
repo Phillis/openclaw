@@ -375,6 +375,7 @@ function createAttemptAbortError(signal: AbortSignal): Error {
   return createAbortError("request aborted", { cause: signal.reason });
 }
 
+/** Fork (run-budget kill): a tagged timeout so the producer can be attributed. */
 export const RUN_BUDGET_TIMEOUT_ERROR_CODE = "OPENCLAW_RUN_BUDGET_TIMEOUT";
 
 export function createRunBudgetTimeoutError() {

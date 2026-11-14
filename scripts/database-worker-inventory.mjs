@@ -26,6 +26,30 @@ const testSuites = new Set([
 ]);
 const reviewed = new Map([
   [
+    "src/sessions/loop-governor.ts",
+    {
+      tier: "T2",
+      evidence:
+        "Fork patch (agents.loopGovernor, default off). Per-agent hourly non-interactive turn budget counts live in the shared state DB so they survive restarts; the admission check runs synchronously on the session-work admission path before any worker hop, and the read-modify-write must be atomic against concurrent admissions. No worker round-trip is available at this point in the lifecycle.",
+    },
+  ],
+  [
+    "src/config/sessions/session-transcript-truncate.ts",
+    {
+      tier: "T2",
+      evidence:
+        "Fork patch (wc9 host batch A). Transcript hard-truncate runs inline in the reply-finalization path, after the turn is already settled; moving it behind a worker would release the byte budget only after the reply was delivered.",
+    },
+  ],
+  [
+    "src/config/sessions/session-accessor.sqlite-transcript-probe.ts",
+    {
+      tier: "T2",
+      evidence:
+        "Fork patch (heartbeat-zero-transcript-watchdog). Zero-transcript heartbeat detection probes the agent DB read-only on the watchdog tick; the probe is a single indexed count with no write path.",
+    },
+  ],
+  [
     "src/config/sessions/goals-operations.ts",
     {
       priority: 99,

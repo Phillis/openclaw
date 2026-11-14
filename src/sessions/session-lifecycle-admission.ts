@@ -582,12 +582,13 @@ export async function beginSessionWorkAdmission(params: {
       identities: rawIdentities,
       signal,
       run: async () => {
-        // Fork (agents.loopGovernor, default off): hourly non-interactive turn
-        // budget admission at the outermost session work admission.
-        checkLoopGovernorAdmissionForAdmissionScope(
-          CURRENT_SESSION_WORK_ADMISSIONS.getStore()?.size === 0,
-          identities,
-        );
+        // Fork (agents.loopGovernor, default off): the outermost admission of a
+        // turn is counted; nested work must never consume governor budget.
+        const current = new Set(CURRENT_SESSION_WORK_ADMISSIONS.getStore());
+        const outermostAdmission = current.size === 0;
+        current.add(admission);
+        return await CURRENT_SESSION_WORK_ADMISSIONS.run(current, async () => {
+        checkLoopGovernorAdmissionForAdmissionScope(outermostAdmission, identities);
         if (params.revalidateAllowed && params.assertAllowed) {
           await lease.run(async () => await params.assertAllowed?.(signal));
         }
@@ -617,6 +618,7 @@ export async function beginSessionWorkAdmission(params: {
           { reentrant: true, identities: params.storeWriterIdentities, signal },
         );
         return lease;
+        });
       },
     });
     // Queued acquisition may sit behind the mutation's locks. Abort releases only

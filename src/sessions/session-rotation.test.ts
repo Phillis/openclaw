@@ -1,5 +1,6 @@
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { useAutoCleanupTempDirTracker } from "../../test/helpers/temp-dir.js";
+import { captureRuntimeConfigAsyncReader } from "../config/io.js";
 import { resolveSessionWorkStartError } from "../config/sessions/lifecycle.js";
 import { loadSessionEntry, upsertSessionEntryCore } from "../config/sessions/session-accessor.js";
 import { closeOpenClawAgentDatabasesForTest } from "../state/openclaw-agent-db.js";
@@ -18,6 +19,12 @@ import {
 } from "./session-rotation.js";
 
 const BASE_KEY = "agent:agency:slack:direct:peer-42";
+
+// 11.3: session entry writes now resolve the store path through the published
+// runtime config, so it must be captured before the first seed.
+beforeAll(async () => {
+  await captureRuntimeConfigAsyncReader()();
+});
 
 const tempDirs = useAutoCleanupTempDirTracker(afterEach);
 

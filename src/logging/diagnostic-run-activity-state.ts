@@ -340,3 +340,19 @@ export function resetSessionActivityIndexesForTest(): void {
   activityByRunId.clear();
   activeDiagnosticOwners.clear();
 }
+
+/**
+ * Fork (RC220): fail-open wrapper for the heartbeat. A prune failure must never
+ * break the liveness heartbeat, and the call site stays one line inside an
+ * already oversized function.
+ */
+export function pruneIdleSessionActivityFailOpen(
+  now = Date.now(),
+  diag?: { debug: (message: string) => void },
+): void {
+  try {
+    pruneIdleSessionActivity(now);
+  } catch (error) {
+    diag?.debug(`session activity prune failed: ${String(error)}`);
+  }
+}

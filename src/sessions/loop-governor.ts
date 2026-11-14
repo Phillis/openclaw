@@ -301,20 +301,20 @@ export function checkLoopGovernorAdmissionForAdmissionScope(
     return;
   }
   let agentSessionKey: string | undefined;
-  for (const identity of identities) {
-    // 9.6: decodeSessionIdentity became module-private upstream; the identity
+  for (const raw of identities) {
+    // 11.3: decodeSessionIdentity became module-private upstream; the identity
     // wire shape is JSON [scope, identity] — decode inline (same tolerance).
-    let raw: string = identity;
+    let decodedKey: string = raw;
     try {
-      const decoded: unknown = JSON.parse(identity);
+      const decoded: unknown = JSON.parse(raw);
       if (Array.isArray(decoded) && decoded.length === 2 && typeof decoded[1] === "string") {
-        raw = decoded[1];
+        decodedKey = decoded[1];
       }
     } catch {
       // non-JSON identity: use verbatim
     }
-    if (raw && agentIdFromSessionKey(raw)) {
-      agentSessionKey = raw;
+    if (decodedKey && agentIdFromSessionKey(decodedKey)) {
+      agentSessionKey = decodedKey;
       break;
     }
   }

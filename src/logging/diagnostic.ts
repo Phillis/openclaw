@@ -35,7 +35,7 @@ import {
 } from "./diagnostic-phase.js";
 import {
   getDiagnosticSessionActivitySnapshot,
-  pruneIdleSessionActivity,
+  pruneIdleSessionActivityFailOpen,
   resetDiagnosticRunActivityForTest,
   resolveRunStaleThresholdMs,
   startDiagnosticRunActivityTracking,
@@ -865,23 +865,7 @@ export function startGatewayDiagnosticHeartbeat(
       );
     }
     pruneDiagnosticSessionStates(now, true);
-    /*
-     * RC220 (2026-10-31): age out the session-ACTIVITY indexes on the same
-     * cadence as the session-STATE map above. Those two maps are populated
-     * together but only the state map was bounded, so retired sessions (rotated
-     * supervision epochs, per-run handoff sessions) kept a SessionActivity entry
-     * for the process lifetime. Two measured consequences:
-     *   - the sweep below re-observed dead keys and emitted
-     *     `stalled session ... active_work_without_progress` indefinitely
-     *     (11/11 sampled keys were MISSING or `done` on sessions.describe);
-     *   - unbounded retention of run/tool/model-call maps fed the heap plateau.
-     * Fail-open: a prune failure must never break the heartbeat.
-     */
-    try {
-      pruneIdleSessionActivity(now);
-    } catch (error) {
-      diag.debug(`session activity prune failed: ${String(error)}`);
-    }
+    pruneIdleSessionActivityFailOpen(now, diag); // fork RC220: same cadence as the state map
     const work = getDiagnosticWorkSnapshot(now);
     const rawLivenessSample = (opts?.sampleLiveness ?? sampleDiagnosticLiveness)(now, work);
     // Keep sampling during grace so event-loop delay baselines reset, but suppress startup-only reports.

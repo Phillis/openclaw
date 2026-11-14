@@ -1,3 +1,4 @@
+/* oxlint-disable max-lines -- TODO: split this grandfathered oversized file. */
 import type { AgentMessage } from "../../packages/agent-core/src/types.js";
 import type { NormalizedUsage } from "../agents/usage.js";
 import type { GetReplyOptions } from "../auto-reply/get-reply-options.types.js";
@@ -258,13 +259,7 @@ export type PluginHookModelCallEndedEvent = PluginHookModelCallBaseEvent & {
   durationMs: number;
   outcome: "completed" | "error";
   errorCategory?: string;
-  failureKind?:
-    | "aborted"
-    | "connection_closed"
-    | "connection_reset"
-    | "terminated"
-    | "timeout"
-    | "run_budget_timeout";
+  failureKind?: "aborted" | "connection_closed" | "connection_reset" | "terminated" | "timeout" | "run_budget_timeout";
   requestPayloadBytes?: number;
   responseStreamBytes?: number;
   timeToFirstByteMs?: number;

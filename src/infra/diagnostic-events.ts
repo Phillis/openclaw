@@ -1,3 +1,4 @@
+/* oxlint-disable max-lines -- TODO: split this grandfathered oversized file. */
 import { randomUUID } from "node:crypto";
 import type { EmbeddedAgentExecutionPhase } from "../agents/embedded-agent-runner/execution-phase.js";
 import type { OpenClawConfig } from "../config/types.openclaw.js";
@@ -668,13 +669,7 @@ type DiagnosticModelCallCompletedEvent = DiagnosticModelCallEndedEvent & {
 type DiagnosticModelCallErrorEvent = DiagnosticModelCallEndedEvent & {
   type: "model.call.error";
   errorCategory: string;
-  failureKind?:
-    | "aborted"
-    | "connection_closed"
-    | "connection_reset"
-    | "terminated"
-    | "timeout"
-    | "run_budget_timeout";
+  failureKind?: "aborted" | "connection_closed" | "connection_reset" | "terminated" | "timeout" | "run_budget_timeout";
   memory?: DiagnosticMemoryUsage;
 };
 

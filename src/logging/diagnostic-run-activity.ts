@@ -61,6 +61,7 @@ import {
 
 export {
   pruneIdleSessionActivity,
+  pruneIdleSessionActivityFailOpen,
   sessionActivityIndexSizes,
 } from "./diagnostic-run-activity-state.js";
 

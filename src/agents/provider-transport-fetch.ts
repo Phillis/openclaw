@@ -558,11 +558,8 @@ const TRANSPORT_5XX_RETRY_STATUSES = new Set([500, 502, 503, 504]);
 /** Bounded backoff schedule for the transport-level 5xx retry. */
 const TRANSPORT_5XX_RETRY_DELAY_MS = [2_000, 5_000];
 
-function isReplayableModelFetchBody(
-  // SAFETY: structural body-only view of the guarded fetch init; baseInit's full type is closure-local.
-  init: { body?: unknown } | undefined,
-): boolean {
-  const body = (init as { body?: unknown } | undefined)?.body;
+function isReplayableModelFetchBody(init: { body?: unknown } | undefined): boolean {
+  const body = init?.body;
   return (
     body == null ||
     typeof body === "string" ||
