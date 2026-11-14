@@ -109,6 +109,10 @@ import {
   withProviderResponseHook,
 } from "./transport-stream-shared.js";
 import { redactIdentifier } from "./transport-utils.js";
+import {
+  resolveHealthWrappedModelFetch,
+  unwrapOpenAIResponsesTransportOpenError,
+} from "./openai-responses-transport-health.js";
 
 export function createOpenAIResponsesClient(
   model: Model,
@@ -116,12 +120,19 @@ export function createOpenAIResponsesClient(
   defaultHeaders: Record<string, string>,
   fetchOverride?: typeof globalThis.fetch,
 ) {
+  const guardedFetch = fetchOverride ?? buildGuardedModelFetch(model);
+  // Fork (openai-responses transport health): wrap the ChatGPT-native Responses
+  // transport with concurrency capping, rate-limit circuit breaking, and
+  // Retry-After/x-ratelimit honoring backoff, and disable the SDK's own
+  // (non-streaming only) retries so we are the single retry owner.
+  const { fetch, healthEnabled } = resolveHealthWrappedModelFetch(guardedFetch, model);
   return new OpenAI({
     apiKey,
     baseURL: resolveOpenAIClientBaseUrl(model),
     dangerouslyAllowBrowser: true,
     defaultHeaders,
-    fetch: fetchOverride ?? buildGuardedModelFetch(model),
+    fetch,
+    ...(healthEnabled ? { maxRetries: 0 } : {}),
     ...buildOpenAISdkClientOptions(model),
   });
 }
@@ -624,6 +635,16 @@ function createResponsesTransportExecutor(config: ResponsesTransportExecutorOpti
           compactRequest.reject(error);
           failTransportStream({ stream, output, signal: options?.signal, error });
           return;
+        }
+        // Fork: unwrap a breaker-open failure so the fallback layer sees the typed
+        // identity (not a generic connection error wrapped by the SDK).
+        const transportError = unwrapOpenAIResponsesTransportOpenError(error) ?? error;
+        if (transportError !== error) {
+          log.warn(
+            `[responses] circuit breaker open: provider=${model.provider} api=${model.api} ` +
+              `model=${model.id} (fail-fast, not dispatching to avoid hammering 429)`,
+          );
+          error = transportError;
         }
         if (error instanceof ResponsesStreamFailure && error.observation) {
           logResponsesFailedNoDetails(error.observation);
