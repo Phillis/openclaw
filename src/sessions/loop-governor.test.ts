@@ -14,10 +14,6 @@ import {
   loopGovernorKindFromSessionKey,
   LoopGovernorBudgetExceededError,
 } from "./loop-governor.js";
-import {
-  beginSessionWorkAdmission,
-  type SessionWorkAdmissionLease,
-} from "./session-lifecycle-admission.js";
 
 const tempDirs = useAutoCleanupTempDirTracker(afterEach);
 
@@ -40,58 +36,33 @@ afterEach(() => {
   clearRuntimeConfigSnapshot();
 });
 
-describe("loop governor via session work admission", () => {
+describe("loop governor at the session-turn admission hook", () => {
   it("parks non-interactive admissions after the hourly budget; interactive never", async () => {
     const cfg = makeCfg(2, ["oscar"]);
-    // The admission chokepoint resolves the shared state DB via env, so point
-    // the global state dir at the temp dir for this integration test.
-    const prevDir = process.env.OPENCLAW_STATE_DIR;
-    process.env.OPENCLAW_STATE_DIR = tempDirs.make("openclaw-loop-governor-admission-");
-    setRuntimeConfigSnapshot(cfg as OpenClawConfig);
-    const leases: SessionWorkAdmissionLease[] = [];
-    try {
-      leases.push(
-        await beginSessionWorkAdmission({
-          scope: "scope",
-          identities: [CRON_KEYS[0]],
-          assertAllowed: () => {},
-        }),
+    const options = stateOptions();
+    // Interactive DM-shaped admission still admitted at breach.
+    for (const key of [CRON_KEYS[0], CRON_KEYS[1]]) {
+      expect(checkLoopGovernorAdmission({ sessionKey: key, cfg, stateOptions: options })).toBe(
+        true,
       );
-      leases.push(
-        await beginSessionWorkAdmission({
-          scope: "scope",
-          identities: [CRON_KEYS[1]],
-          assertAllowed: () => {},
-        }),
-      );
-      // Third non-interactive admission parked with the typed error.
-      await expect(
-        beginSessionWorkAdmission({
-          scope: "scope",
-          identities: [SUBAGENT_REQUEST_KEY],
-          assertAllowed: () => {},
-        }),
-      ).rejects.toThrow(LoopGovernorBudgetExceededError);
-      // Interactive DM-shaped admission still admitted at breach.
-      const interactive = await beginSessionWorkAdmission({
-        scope: "scope",
-        identities: [INTERACTIVE_KEY],
-        assertAllowed: () => {},
-      });
-      leases.push(interactive);
-    } finally {
-      for (const lease of leases) {
-        lease.release();
-      }
-      if (prevDir === undefined) {
-        delete process.env.OPENCLAW_STATE_DIR;
-      } else {
-        process.env.OPENCLAW_STATE_DIR = prevDir;
-      }
     }
+    // Third non-interactive admission parked with the typed error.
+    expect(() =>
+      checkLoopGovernorAdmission({
+        sessionKey: SUBAGENT_REQUEST_KEY,
+        cfg,
+        stateOptions: options,
+      }),
+    ).toThrow(LoopGovernorBudgetExceededError);
+    expect(
+      checkLoopGovernorAdmission({
+        sessionKey: INTERACTIVE_KEY,
+        cfg,
+        stateOptions: options,
+      }),
+    ).toBe(true);
   });
 });
-
 describe("loop governor", () => {
   it("feature-off default: no policy => every turn admitted", () => {
     const options = stateOptions();

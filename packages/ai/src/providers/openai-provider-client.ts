@@ -2,6 +2,7 @@ import OpenAI, { AzureOpenAI } from "openai";
 import type { ModelFetchOptions } from "../host.js";
 import { buildGuardedModelFetch } from "../transports/host-policy.js";
 import { resolveAzureOpenAIApiVersion } from "../transports/openai-responses-replay-internal.js";
+import { resolveHealthWrappedModelFetch } from "../transports/openai-responses-transport-health.js";
 import { buildOpenAISdkClientOptions } from "../transports/openai-transport-params.js";
 import {
   resolveOpenAIClientBaseUrl,
@@ -55,12 +56,19 @@ export function createOpenAIResponsesClient(
   defaultHeaders: ModelRequestHeaders,
   fetchOverride?: typeof globalThis.fetch,
 ) {
+  const guardedFetch = fetchOverride ?? buildGuardedModelFetch(model);
+  // Fork (openai-responses transport health): wrap the ChatGPT-native Responses
+  // transport with concurrency capping, rate-limit circuit breaking, and
+  // Retry-After/x-ratelimit honoring backoff, and disable the SDK's own
+  // (non-streaming only) retries so we are the single retry owner.
+  const { fetch, healthEnabled } = resolveHealthWrappedModelFetch(guardedFetch, model);
   return new OpenAI({
     apiKey,
     baseURL: resolveOpenAIClientBaseUrl(model),
     dangerouslyAllowBrowser: true,
     defaultHeaders,
-    fetch: fetchOverride ?? buildGuardedModelFetch(model),
+    fetch,
+    ...(healthEnabled ? { maxRetries: 0 } : {}),
     ...buildOpenAISdkClientOptions(model),
   });
 }

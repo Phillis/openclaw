@@ -19,10 +19,7 @@ import {
   ensureLoopGovernorKindTurnCountsSchema,
   ensureLoopGovernorTurnCountsSchema,
 } from "../state/openclaw-state-db-schema-additive.js";
-import type {
-  Generated,
-  DB as OpenClawStateKyselyDatabase,
-} from "../state/openclaw-state-db.generated.js";
+import type { Generated } from "../state/openclaw-state-db.generated.js";
 import {
   openOpenClawStateDatabase,
   type OpenClawStateDatabaseOptions,
@@ -37,7 +34,15 @@ const log = createSubsystemLogger("loop-governor");
 
 const HOUR_MS = 3_600_000;
 
-type LoopGovernorStore = Pick<OpenClawStateKyselyDatabase, "loop_governor_turn_counts">;
+type LoopGovernorStore = {
+  loop_governor_turn_counts: {
+    agent_id: string;
+    hour_bucket: number;
+    turn_count: Generated<number>;
+    alerted: Generated<number>;
+    updated_at_ms: number;
+  };
+};
 
 const ensuredDatabases = new WeakSet<object>();
 
