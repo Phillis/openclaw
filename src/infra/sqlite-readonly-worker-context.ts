@@ -1,4 +1,6 @@
-import { AsyncLocalStorage } from "node:async_hooks";
+import { AsyncContext } from "../shared/async-context.js";
+import { runWithAsyncStore } from "../shared/async-store.js";
+import { materializeErrorStack, throwSettledAggregate } from "./error-graph-internal.js";
 import type { SqliteReadOnlyWorkerSession } from "./sqlite-readonly-worker-session-types.js";
 
 export type SqliteReadOnlyWorkerScope = {
@@ -10,9 +12,41 @@ export type SqliteReadOnlyWorkerScope = {
   worker?: SqliteReadOnlyWorkerSession;
   releaseReadWorker?: () => Promise<void>;
 };
-export const readOnlyWorkerScope = new AsyncLocalStorage<SqliteReadOnlyWorkerScope>();
+export const readOnlyWorkerScope = new AsyncContext<SqliteReadOnlyWorkerScope>(
+  Symbol("sqliteReadOnlyWorkerScope"),
+);
+let nativeAuthReaderReuseScopes = 0;
 
-/** Reuse child imports until the lifecycle owner closes; reads reacquire source admission. */
+export async function withSqliteAuthReaderReuse<T>(operation: () => Promise<T>): Promise<T> {
+  nativeAuthReaderReuseScopes++;
+  try {
+    return await operation();
+  } finally {
+    nativeAuthReaderReuseScopes--;
+  }
+}
+
+export function shouldReuseBusySqliteAuthReader(): boolean {
+  return nativeAuthReaderReuseScopes > 0;
+}
+
+export function resolveSqliteInspectionSignal(signal?: AbortSignal): AbortSignal | undefined {
+  const scope = readOnlyWorkerScope.getStore();
+  return scope
+    ? signal
+      ? AbortSignal.any([signal, scope.controller.signal])
+      : scope.controller.signal
+    : signal;
+}
+
+export class SqliteReadOnlyWorkerScopeClosedError extends Error {
+  readonly code = "SQLITE_READONLY_WORKER_SCOPE_CLOSED";
+
+  constructor() {
+    super("SQLite read-only worker scope closed");
+  }
+}
+
 export function createSqliteReadOnlyWorkerScope(options?: {
   signal: AbortSignal;
   deadlineOwnedByCaller: boolean;
@@ -32,41 +66,38 @@ export function createSqliteReadOnlyWorkerScope(options?: {
   let closing: Promise<void> | undefined;
   return {
     run<T>(operation: () => T): T {
-      return readOnlyWorkerScope.run(scope, operation);
+      return runWithAsyncStore(readOnlyWorkerScope, scope, operation);
     },
     close(): Promise<void> {
       closing ??= (async () => {
         options?.signal.removeEventListener("abort", abort);
         scope.active = false;
-        scope.controller.abort(new Error("SQLite read-only worker scope closed"));
+        scope.controller.abort(new SqliteReadOnlyWorkerScopeClosedError());
+        materializeErrorStack(scope.controller.signal.reason);
         await Promise.allSettled(scope.pending);
         const closed = await Promise.allSettled([
           scope.worker?.close(),
           scope.releaseReadWorker?.(),
         ]);
-        const failures = closed.flatMap((result) =>
-          result.status === "rejected" ? [result.reason] : [],
-        );
-        if (failures.length > 0) {
-          throw new AggregateError(failures, "SQLite read-only worker scope cleanup failed");
-        }
+        throwSettledAggregate(closed, "SQLite read-only worker scope cleanup failed");
       })();
       return closing;
     },
   };
 }
 
-/** Carry the owning readers into callbacks without retaining startup or request authority. */
 export function captureSqliteReadOnlyWorkerScope(): <T>(operation: () => T) => T {
   const scope = readOnlyWorkerScope.getStore();
   return (operation) => {
     if (!scope) {
-      return readOnlyWorkerScope.exit(operation);
+      return readOnlyWorkerScope.getStore() === undefined
+        ? operation()
+        : readOnlyWorkerScope.exit(operation);
     }
     if (!scope.active) {
-      throw new Error("SQLite read-only worker scope closed");
+      throw new SqliteReadOnlyWorkerScopeClosedError();
     }
     scope.controller.signal.throwIfAborted();
-    return readOnlyWorkerScope.run(scope, operation);
+    return runWithAsyncStore(readOnlyWorkerScope, scope, operation);
   };
 }

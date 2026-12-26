@@ -76,7 +76,6 @@ function unavailableReason(
     : undefined;
 }
 
-/** One projection owns device presentation, restore eligibility, and submit eligibility. */
 export function projectDevicePlacements(
   environments: readonly DraftEnvironment[] | null,
   requirement: DevicePlacementRequirement = DEFAULT_DEVICE_PLACEMENT,
@@ -88,7 +87,7 @@ export function projectDevicePlacements(
         return [];
       }
       const deviceId = environment.id.slice("node:".length).trim();
-      if (!deviceId) {
+      if (!deviceId || deviceId.startsWith("ssh:")) {
         return [];
       }
       const disabledReason = placementDisabledReason ?? unavailableReason(environment, requirement);
@@ -206,5 +205,17 @@ export function canUseDeviceFolder(
         device.selectable &&
         device.workerHost?.deviceFolders === true,
     ),
+  );
+}
+
+export function findBrowsableDeviceFolderHost(
+  deviceId: string,
+  devices: readonly DevicePlacementOption[],
+): DevicePlacementOption | undefined {
+  return devices.find(
+    (device) =>
+      device.deviceId === deviceId &&
+      device.workerHost?.deviceFolders === true &&
+      device.invocableCommands?.includes("fs.listDir"),
   );
 }

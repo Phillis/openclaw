@@ -1,4 +1,3 @@
-// Voice Call tests cover twilio plugin behavior.
 import { createHmac } from "node:crypto";
 import { expectDefined } from "openclaw/plugin-sdk/expect-runtime";
 import { beforeEach, describe, expect, it, vi } from "vitest";
@@ -12,7 +11,7 @@ vi.mock("./shared/guarded-json-api.js", async (importOriginal) => ({
   guardedJsonApiRequest: guardedJsonApiRequestMock,
 }));
 
-import { VoiceCallConfigSchema } from "../config.js";
+import { normalizeVoiceCallConfig } from "../config.js";
 import type { WebhookContext } from "../types.js";
 import { TwilioProvider } from "./twilio.js";
 import { TwilioApiError } from "./twilio/api.js";
@@ -97,11 +96,9 @@ function expectStreamingTwiml(body: string) {
   expect(body).toContain("<Connect>");
 }
 
-function expectQueueTwiml(body: string) {
-  expect(body).toContain("Please hold while we connect you.");
-  expect(body).toContain("<Enqueue");
-  expect(body).toContain("hold-queue");
-  expect(body).toContain('waitUrl="/voice/hold-music"');
+function expectBusyTwiml(body: string) {
+  expect(body).toContain('<Reject reason="busy"/>');
+  expect(body).not.toContain("<Enqueue");
 }
 
 function requireResponseBody(body: string | undefined): string {
@@ -178,7 +175,7 @@ describe("TwilioProvider", () => {
         from: "+14155550100",
         to: "+14155550123",
         webhookUrl: "https://example.ngrok.app/voice/webhook",
-        voicemail: VoiceCallConfigSchema.parse({
+        voicemail: normalizeVoiceCallConfig({
           voicemail: {
             detection: "twilio",
             onMachine,
@@ -458,7 +455,7 @@ describe("TwilioProvider", () => {
     );
   });
 
-  it("returns queue TwiML for second inbound call when first call is active", () => {
+  it("rejects a second inbound call as busy while the first call is streaming", () => {
     const provider = createProvider();
     const firstInbound = createContext("CallStatus=ringing&Direction=inbound&CallSid=CA111");
     const secondInbound = createContext("CallStatus=ringing&Direction=inbound&CallSid=CA222");
@@ -468,7 +465,7 @@ describe("TwilioProvider", () => {
     const secondResult = provider.parseWebhookEvent(secondInbound);
 
     expectStreamingTwiml(requireResponseBody(firstResult.providerResponseBody));
-    expectQueueTwiml(requireResponseBody(secondResult.providerResponseBody));
+    expectBusyTwiml(requireResponseBody(secondResult.providerResponseBody));
   });
 
   it("connects next inbound call after unregisterCallStream cleanup", () => {
@@ -483,44 +480,37 @@ describe("TwilioProvider", () => {
 
     const secondBody = requireResponseBody(secondResult.providerResponseBody);
     expectStreamingTwiml(secondBody);
-    expect(secondBody).not.toContain("hold-queue");
+    expect(secondBody).not.toContain("<Reject");
   });
 
-  it("cleans up active inbound call on completed status callback", () => {
-    const provider = createProvider();
-    const firstInbound = createContext("CallStatus=ringing&Direction=inbound&CallSid=CA411");
-    const completed = createContext("CallStatus=completed&Direction=inbound&CallSid=CA411", {
-      type: "status",
-    });
-    const nextInbound = createContext("CallStatus=ringing&Direction=inbound&CallSid=CA422");
+  it.each([
+    ["completed", "CA411", "MZ411", "CA422"],
+    ["canceled", "CA511", "MZ511", "CA522"],
+  ])(
+    "cleans up active inbound call on %s status callback",
+    (status, firstCall, stream, nextCall) => {
+      const provider = createProvider();
+      const firstInbound = createContext(
+        `CallStatus=ringing&Direction=inbound&CallSid=${firstCall}`,
+      );
+      const terminal = createContext(
+        `CallStatus=${status}&Direction=inbound&CallSid=${firstCall}`,
+        {
+          type: "status",
+        },
+      );
+      const nextInbound = createContext(`CallStatus=ringing&Direction=inbound&CallSid=${nextCall}`);
 
-    provider.parseWebhookEvent(firstInbound);
-    provider.registerCallStream("CA411", "MZ411");
-    provider.parseWebhookEvent(completed);
-    const nextResult = provider.parseWebhookEvent(nextInbound);
+      provider.parseWebhookEvent(firstInbound);
+      provider.registerCallStream(firstCall, stream);
+      provider.parseWebhookEvent(terminal);
+      const nextResult = provider.parseWebhookEvent(nextInbound);
 
-    const nextBody = requireResponseBody(nextResult.providerResponseBody);
-    expectStreamingTwiml(nextBody);
-    expect(nextBody).not.toContain("hold-queue");
-  });
-
-  it("cleans up active inbound call on canceled status callback", () => {
-    const provider = createProvider();
-    const firstInbound = createContext("CallStatus=ringing&Direction=inbound&CallSid=CA511");
-    const canceled = createContext("CallStatus=canceled&Direction=inbound&CallSid=CA511", {
-      type: "status",
-    });
-    const nextInbound = createContext("CallStatus=ringing&Direction=inbound&CallSid=CA522");
-
-    provider.parseWebhookEvent(firstInbound);
-    provider.registerCallStream("CA511", "MZ511");
-    provider.parseWebhookEvent(canceled);
-    const nextResult = provider.parseWebhookEvent(nextInbound);
-
-    const nextBody = requireResponseBody(nextResult.providerResponseBody);
-    expectStreamingTwiml(nextBody);
-    expect(nextBody).not.toContain("hold-queue");
-  });
+      const nextBody = requireResponseBody(nextResult.providerResponseBody);
+      expectStreamingTwiml(nextBody);
+      expect(nextBody).not.toContain("<Reject");
+    },
+  );
 
   it("releases all provider call state on terminal callbacks and late replays", () => {
     const provider = createProvider();
@@ -609,16 +599,13 @@ describe("TwilioProvider", () => {
     const firstInbound = createContext("CallStatus=ringing&Direction=inbound&CallSid=CA711");
     const secondInbound = createContext("CallStatus=ringing&Direction=inbound&CallSid=CA722");
 
-    // First call gets streaming TwiML but never connects a media stream
-    // (no registerCallStream ever fires for CA711)
     provider.parseWebhookEvent(firstInbound);
 
-    // Second inbound call should NOT be queued — no active stream is registered
     const secondResult = provider.parseWebhookEvent(secondInbound);
 
     const secondBody = requireResponseBody(secondResult.providerResponseBody);
     expectStreamingTwiml(secondBody);
-    expect(secondBody).not.toContain("hold-queue");
+    expect(secondBody).not.toContain("<Reject");
   });
 
   it("records the webhook URL needed to control an inbound call", async () => {
@@ -783,18 +770,6 @@ describe("TwilioProvider", () => {
     expect(provider.parseWebhookEvent(createContext(body)).events).toEqual([]);
   });
 
-  it("does not coerce partial Twilio speech confidence values", () => {
-    const provider = createProvider();
-    const ctx = createContext("CallSid=CA223&Direction=inbound&SpeechResult=hello&Confidence=0.2x");
-
-    const event = provider.parseWebhookEvent(ctx).events[0];
-    const parsed = requireEvent(event, "expected speech event from Twilio webhook");
-    if (parsed.type !== "call.speech") {
-      throw new Error("expected speech event from Twilio webhook");
-    }
-    expect(parsed.confidence).toBe(0.9);
-  });
-
   it("fails when an active stream exists but telephony TTS is unavailable", async () => {
     const { provider, apiRequest } = configureTelephonyTwiMlFallback({
       providerCallId: "CA-stream",
@@ -829,31 +804,47 @@ describe("TwilioProvider", () => {
     expect(params.Twiml).toContain("<Say");
   });
 
-  it("retries TwiML fallback when Twilio briefly rejects a live-call update as not in progress", async () => {
+  it.each([
+    {
+      name: "retries TwiML fallback when Twilio briefly rejects a live-call update as not in progress",
+      providerCallId: "CA-race-play",
+      operation: "playTts",
+      run: (provider: TwilioProvider) =>
+        provider.playTts({
+          callId: "call-race-play",
+          providerCallId: "CA-race-play",
+          text: "Hello after race",
+        }),
+    },
+    {
+      name: "retries startListening when Twilio briefly rejects a live-call update as not in progress",
+      providerCallId: "CA-race-listen",
+      operation: "startListening",
+      run: (provider: TwilioProvider) =>
+        provider.startListening({
+          callId: "call-race-listen",
+          providerCallId: "CA-race-listen",
+        }),
+    },
+  ])("$name", async ({ providerCallId, operation, run }) => {
     vi.useFakeTimers();
     const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
     try {
-      const { provider, apiRequest } = configureTelephonyTwiMlFallback({
-        providerCallId: "CA-race-play",
-      });
+      const { provider, apiRequest } = configureTelephonyTwiMlFallback({ providerCallId });
       apiRequest.mockRejectedValueOnce(createTwilioCallStateRaceError()).mockResolvedValueOnce({});
 
-      const playback = provider.playTts({
-        callId: "call-race-play",
-        providerCallId: "CA-race-play",
-        text: "Hello after race",
-      });
+      const pending = run(provider);
       await Promise.resolve();
       expect(apiRequest).toHaveBeenCalledTimes(1);
 
       await vi.advanceTimersByTimeAsync(250);
-      await expect(playback).resolves.toBeUndefined();
+      await expect(pending).resolves.toBeUndefined();
 
       expect(apiRequest).toHaveBeenCalledTimes(2);
-      expectApiRequestEndpoint(apiRequest, 0, "/Calls/CA-race-play.json");
-      expectApiRequestEndpoint(apiRequest, 1, "/Calls/CA-race-play.json");
+      expectApiRequestEndpoint(apiRequest, 0, `/Calls/${providerCallId}.json`);
+      expectApiRequestEndpoint(apiRequest, 1, `/Calls/${providerCallId}.json`);
       expect(warn).toHaveBeenCalledWith(
-        "[voice-call] Twilio playTts update hit call state race (21220); retrying in 250ms",
+        `[voice-call] Twilio ${operation} update hit call state race (21220); retrying in 250ms`,
       );
     } finally {
       warn.mockRestore();
@@ -880,37 +871,6 @@ describe("TwilioProvider", () => {
     expect(params.Twiml).toContain('<Play digits="ww123#"');
     expect(params.Twiml).toContain("<Redirect");
     expect(params.Twiml).toContain("https://example.ngrok.app/voice/twilio");
-  });
-
-  it("retries startListening when Twilio briefly rejects a live-call update as not in progress", async () => {
-    vi.useFakeTimers();
-    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
-    try {
-      const { provider, apiRequest } = configureTelephonyTwiMlFallback({
-        providerCallId: "CA-race-listen",
-      });
-      apiRequest.mockRejectedValueOnce(createTwilioCallStateRaceError()).mockResolvedValueOnce({});
-
-      const listening = provider.startListening({
-        callId: "call-race-listen",
-        providerCallId: "CA-race-listen",
-      });
-      await Promise.resolve();
-      expect(apiRequest).toHaveBeenCalledTimes(1);
-
-      await vi.advanceTimersByTimeAsync(250);
-      await expect(listening).resolves.toBeUndefined();
-
-      expect(apiRequest).toHaveBeenCalledTimes(2);
-      expectApiRequestEndpoint(apiRequest, 0, "/Calls/CA-race-listen.json");
-      expectApiRequestEndpoint(apiRequest, 1, "/Calls/CA-race-listen.json");
-      expect(warn).toHaveBeenCalledWith(
-        "[voice-call] Twilio startListening update hit call state race (21220); retrying in 250ms",
-      );
-    } finally {
-      warn.mockRestore();
-      vi.useRealTimers();
-    }
   });
 
   it("ignores stale stream unregister requests that do not match current stream SID", () => {

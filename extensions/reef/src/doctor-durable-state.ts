@@ -9,8 +9,6 @@ import {
   type PluginDoctorStateMigrationContext,
 } from "openclaw/plugin-sdk/runtime-doctor-migrations";
 import { isRecord } from "openclaw/plugin-sdk/string-coerce-runtime";
-// Import from defining modules, not the protocol barrel: index.js re-exports
-// guard-adapters, whose provider-http graph doctor enumeration must not cold-load.
 import { verifyChain, type AuditEntry } from "../protocol/audit.js";
 import { parseVerdict } from "../protocol/guard.js";
 import type { ReviewRequest } from "../protocol/pipeline.js";
@@ -224,7 +222,6 @@ async function readLegacyReefReplay(filePath: string): Promise<ReefReplayRecord[
     try {
       log = parseLegacyReefReplayLine(JSON.parse(line) as unknown);
     } catch (error) {
-      // The old append-only store tolerated only a torn final write.
       if (index === lines.length - 1 && !raw.endsWith("\n")) {
         break;
       }
@@ -333,15 +330,7 @@ async function importReefRuntimeRecords<T>(params: {
     );
   }
   for (const { key, value } of missing) {
-    await store.registerIfAbsent(key, value);
-  }
-  for (const entry of canonicalEntries) {
-    if (JSON.stringify(await store.lookup(entry.key)) !== JSON.stringify(entry.value)) {
-      throw new Error(`current ${params.recordLabel} ${entry.key} changed during import`);
-    }
-  }
-  for (const { key, value } of missing) {
-    if (!params.matches(await store.lookup(key), value)) {
+    if (!(await store.registerIfAbsent(key, value))) {
       throw new Error(params.persistedMismatch(key));
     }
   }
@@ -458,7 +447,9 @@ export const reefAuditStateMigration: PluginDoctorStateMigration = {
           if (existing && JSON.stringify(existing) !== JSON.stringify(record)) {
             throw new Error(`conflicting audit entry ${entry.entryHash}`);
           }
-          await store.registerIfAbsent(key, record);
+          if (!existing && !(await store.registerIfAbsent(key, record))) {
+            throw new Error(`conflicting audit entry ${entry.entryHash}`);
+          }
         }
         const last = retained.at(-1)!;
         const first = retained[0]!;
@@ -477,19 +468,12 @@ export const reefAuditStateMigration: PluginDoctorStateMigration = {
         return { changes, warnings };
       }
     }
-    const persisted = await readStoredReefAudit(store, headStore);
-    if (JSON.stringify(persisted) !== JSON.stringify(retained)) {
-      warnings.push("Failed verifying Reef audit trail after import; left source in place");
-      return { changes, warnings };
-    }
     changes.push(
       `Migrated ${legacy.length} Reef audit ${legacy.length === 1 ? "entry" : "entries"} -> plugin state`,
     );
-    // Persist the verified cardinality before archiving. A rerun can then
-    // distinguish an interrupted empty import from a missing legacy source.
     await migrationStore.register(REEF_AUDIT_MIGRATION_KEY, {
       pending: true,
-      expectedEntries: persisted.length,
+      expectedEntries: retained.length,
     });
     const warningCount = warnings.length;
     await archiveLegacyStateSource({
@@ -498,9 +482,9 @@ export const reefAuditStateMigration: PluginDoctorStateMigration = {
       changes,
       warnings,
     });
-    if (persisted.length < legacy.length && warnings.length === warningCount) {
+    if (retained.length < legacy.length && warnings.length === warningCount) {
       changes.push(
-        `Retained the newest ${persisted.length} Reef audit entries in SQLite; preserved the complete ${legacy.length}-entry chain in the archived legacy source`,
+        `Retained the newest ${retained.length} Reef audit entries in SQLite; preserved the complete ${legacy.length}-entry chain in the archived legacy source`,
       );
     }
     if (warnings.length === warningCount) {
@@ -609,12 +593,7 @@ export const reefRuntimeStateMigration: PluginDoctorStateMigration = {
         if (existing && JSON.stringify(existing) !== JSON.stringify(record)) {
           throw new Error(`saved review ${digest} differs`);
         }
-        if (!existing) {
-          await store.registerIfAbsent(digest, record);
-        }
-      }
-      for (const [digest, record] of retained) {
-        if (JSON.stringify(await store.lookup(digest)) !== JSON.stringify(record)) {
+        if (!existing && !(await store.registerIfAbsent(digest, record))) {
           throw new Error(`persisted review ${digest} differs`);
         }
       }
@@ -652,7 +631,6 @@ export const reefRuntimeStateMigration: PluginDoctorStateMigration = {
         changes.push("Verified all Reef durable state; cleared migration barrier");
       }
     } else if (await durableMigrationStore.lookup(REEF_DURABLE_MIGRATION_KEY)) {
-      // Each source owner reports its failure; this summary must not override its disposition.
       notices.push(
         `Reef durable state migration is incomplete; left migration blocker in place${remainingSources.length > 0 ? ` (${remainingSources.join(", ")})` : ""}`,
       );

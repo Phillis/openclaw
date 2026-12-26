@@ -1,4 +1,6 @@
+import { existsSync } from "node:fs";
 import fs from "node:fs/promises";
+import { isAbsolute, parse as parsePath } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import {
   listAgentEntries,
@@ -13,26 +15,69 @@ import {
   hasResolvedRosterBeforeMigrations,
 } from "../config/agent-roster-provenance.js";
 import { getConfigValueAtPath } from "../config/config-paths.js";
+import { scanEnvTemplateTokens } from "../config/env-substitution.js";
 import { applyImplicitAgentRosterDefaults } from "../config/implicit-agent-roster.js";
+import { resolveConfigPath } from "../config/paths.js";
 import type { ConfigFileSnapshot, OpenClawConfig } from "../config/types.js";
 import { normalizeAgentId } from "../routing/session-key.js";
 import type { RuntimeEnv } from "../runtime.js";
 import { defaultRuntime, writeRuntimeJson } from "../runtime.js";
-import { isRecord, resolveUserPath, shortenHomePath } from "../utils.js";
+import { displayPath, isRecord, resolveUserPath, shortenHomePath } from "../utils.js";
 
 type SetupOptions = { workspace?: string; skipBootstrap?: boolean; json?: boolean };
+type StarterFiles = "first-conversation" | "skipped";
+const STARTER_FILES_NOTE: Record<StarterFiles, string> = {
+  "first-conversation": "starter files are created by the first conversation",
+  skipped: "starter files are skipped because agents.defaults.skipBootstrap is true",
+};
 
 export async function setupCommand(
   opts?: SetupOptions,
   runtime: RuntimeEnv = defaultRuntime,
 ): Promise<void> {
+  const workspace = opts?.workspace?.trim();
+  let selection = opts;
+  if (
+    workspace &&
+    !/^~(?=$|[\\/])/.test(workspace) &&
+    (!isAbsolute(workspace) ||
+      (process.platform === "win32" && parsePath(workspace).root.length === 1))
+  ) {
+    const resolved = resolveUserPath(workspace);
+    if (resolved !== resolved.trimEnd() || scanEnvTemplateTokens(resolved).length > 0) {
+      return rejectWorkspace(
+        opts,
+        runtime,
+        "Choose a path without trailing spaces or environment placeholders.",
+      );
+    }
+    selection = { ...opts, workspace: resolved };
+  }
+  const issue = workspace
+    ? (await import("../infra/workspace-path.js")).inspectWorkspacePath(workspace)
+    : undefined;
+  if (issue && (!issue.missingLinkTarget || existsSync(resolveConfigPath()))) {
+    return rejectWorkspace(opts, runtime, issue.message);
+  }
   return await runWithLocalStateOwner({
     method: "setup",
     params: {},
     target: "agent roster and workspace",
-    onForeignOwner: (scope) => setupWithGatewayOwner(opts, runtime, scope),
-    runLocal: () => setupUnderOwner(opts, runtime),
+    onForeignOwner: (scope) =>
+      issue
+        ? rejectWorkspace(opts, runtime, issue.message)
+        : setupWithGatewayOwner(selection, runtime, scope),
+    runLocal: () => setupUnderOwner(selection, runtime, issue?.message),
   });
+}
+
+async function rejectWorkspace(
+  opts: SetupOptions | undefined,
+  runtime: RuntimeEnv,
+  message: string,
+): Promise<void> {
+  const { rejectOnboardingOption } = await import("./onboard-options.js");
+  rejectOnboardingOption(opts ?? {}, runtime, `Invalid --workspace: ${message}`);
 }
 
 async function readSetupConfig(
@@ -64,7 +109,6 @@ async function readSetupConfig(
   return undefined;
 }
 
-/** The config change setup owns, shared by the offline writer and the Gateway-routed patch. */
 async function planSetupConfig(snapshot: ConfigFileSnapshot, opts: SetupOptions | undefined) {
   const desiredWorkspace =
     typeof opts?.workspace === "string" && opts.workspace.trim()
@@ -79,7 +123,10 @@ async function planSetupConfig(snapshot: ConfigFileSnapshot, opts: SetupOptions 
     : snapshot.sourceConfig;
   const authoredDefaults = cfg.agents?.defaults ?? {};
   const resolvedDefaults = resolvedConfig.agents?.defaults ?? authoredDefaults;
-  const skipBootstrap = opts?.skipBootstrap === true || resolvedDefaults.skipBootstrap === true;
+  const starterFiles: StarterFiles =
+    opts?.skipBootstrap === true || resolvedDefaults.skipBootstrap === true
+      ? "skipped"
+      : "first-conversation";
   const shouldWriteSkipBootstrap =
     opts?.skipBootstrap === true && resolvedDefaults.skipBootstrap !== true;
   const skipBootstrapPath = ["agents", "defaults", "skipBootstrap"];
@@ -120,10 +167,15 @@ async function planSetupConfig(snapshot: ConfigFileSnapshot, opts: SetupOptions 
     desiredWorkspace ??
     configuredWorkspace ??
     (await import("../agents/workspace.js")).DEFAULT_AGENT_WORKSPACE_DIR;
-  // Bare setup is observational for an established roster. Only a caller
-  // override or fresh bootstrap owns a persisted workspace change.
   const shouldWriteWorkspace =
     !snapshot.exists || (desiredWorkspace !== undefined && configuredWorkspace !== workspace);
+  const selectedDir =
+    shouldWriteWorkspace && defaultEntryWorkspace ? resolveUserPath(workspace) : undefined;
+  const keepSharedRoot =
+    selectedDir &&
+    defaultEntryWorkspace &&
+    selectedDir === resolveUserPath(defaultEntryWorkspace) &&
+    (!resolvedDefaults.workspace || selectedDir !== resolveUserPath(resolvedDefaults.workspace));
   const shouldWriteGatewayMode = resolvedConfig.gateway?.mode === undefined;
   const writeInheritedGatewayModeOverride =
     shouldWriteGatewayMode && isInheritedPath(["gateway", "mode"]);
@@ -133,7 +185,6 @@ async function planSetupConfig(snapshot: ConfigFileSnapshot, opts: SetupOptions 
     !defaultEntryWorkspace &&
     isInheritedPath(["agents", "defaults", "workspace"]);
 
-  // Inherited include values become local overrides through explicit paths, not the candidate.
   const applyWrites = (base: OpenClawConfig): OpenClawConfig => {
     let next = base;
     if (shouldPersistRoster) {
@@ -143,22 +194,20 @@ async function planSetupConfig(snapshot: ConfigFileSnapshot, opts: SetupOptions 
       };
     }
     if (shouldWriteWorkspace && !writeInheritedWorkspaceOverride) {
-      const roster = structuredClone(listAgentEntries(next));
-      if (snapshot.exists && defaultEntryWorkspace) {
-        for (const entry of roster) {
-          if (normalizeAgentId(entry.id) === selectedAgentId) {
-            // An explicit workspace follows the resolved setup owner. Fresh and inherited
-            // workspaces stay in defaults so setup does not duplicate them into the roster.
+      const roster = listAgentEntries(next);
+      const entries = roster.length > 0 ? toAgentEntriesRecord(roster) : undefined;
+      if (snapshot.exists && defaultEntryWorkspace && entries) {
+        for (const [id, entry] of Object.entries(entries)) {
+          if (normalizeAgentId(id) === selectedAgentId) {
             entry.workspace = workspace;
           }
         }
       }
-      const entries = roster.length > 0 ? toAgentEntriesRecord(roster) : undefined;
       next = {
         ...next,
         agents: {
           ...next.agents,
-          defaults: { ...next.agents?.defaults, workspace },
+          ...(!keepSharedRoot ? { defaults: { ...next.agents?.defaults, workspace } } : {}),
           ...(entries ? { entries } : {}),
         },
       };
@@ -190,7 +239,9 @@ async function planSetupConfig(snapshot: ConfigFileSnapshot, opts: SetupOptions 
   }
   const updates: string[] = [];
   if (shouldWriteWorkspace) {
-    updates.push("set agents.defaults.workspace");
+    updates.push(
+      keepSharedRoot ? `set workspace for ${selectedAgentId}` : "set agents.defaults.workspace",
+    );
   }
   if (shouldWriteGatewayMode) {
     updates.push("set gateway.mode");
@@ -202,8 +253,7 @@ async function planSetupConfig(snapshot: ConfigFileSnapshot, opts: SetupOptions 
     cfg,
     workspace,
     selectedAgentId,
-    skipBootstrap,
-    skipOptionalBootstrapFiles: resolvedDefaults.skipOptionalBootstrapFiles,
+    starterFiles,
     applyWrites,
     configChanged:
       !snapshot.exists ||
@@ -232,17 +282,22 @@ async function planSetupConfig(snapshot: ConfigFileSnapshot, opts: SetupOptions 
   };
 }
 
-async function setupUnderOwner(opts: SetupOptions | undefined, runtime: RuntimeEnv): Promise<void> {
+async function setupUnderOwner(
+  opts: SetupOptions | undefined,
+  runtime: RuntimeEnv,
+  missingTargetError?: string,
+): Promise<void> {
   const prepared = await readSetupConfig(opts, runtime);
   if (!prepared) {
     return;
   }
   const { snapshot, configPath } = prepared;
+  if (snapshot.exists && missingTargetError) {
+    return rejectWorkspace(opts, runtime, missingTargetError);
+  }
   const plan = await planSetupConfig(snapshot, opts);
   const { workspace, selectedAgentId } = plan;
 
-  // Keep the candidate runtime-shaped. replaceConfigFile persists only its
-  // diff against snapshot.parsed, never resolved include/env values wholesale.
   let next = plan.applyWrites(snapshot.exists ? snapshot.config : plan.cfg);
 
   let creationConfigHash: string | undefined;
@@ -253,6 +308,7 @@ async function setupUnderOwner(opts: SetupOptions | undefined, runtime: RuntimeE
       workspace,
       baseConfig: plan.cfg,
       expectedConfigHash: snapshot.hash ?? null,
+      skipBootstrap: true,
     });
     next = onboardingAgent.config;
     creationConfigHash = onboardingAgent.configHash;
@@ -261,12 +317,13 @@ async function setupUnderOwner(opts: SetupOptions | undefined, runtime: RuntimeE
     }
   }
 
+  const workspaceDir = resolveUserPath(workspace);
+  await fs.mkdir(workspaceDir, { recursive: true });
+
   if (plan.configChanged) {
     const { replaceConfigFile } = await import("../config/config.js");
-    // Preserve inherited values in the candidate; explicit leaves become local overrides.
     await replaceConfigFile({
       nextConfig: next,
-      // Agent creation advanced the revision; keep rejecting foreign writes after it.
       ...(creationConfigHash ? { baseHash: creationConfigHash } : { snapshot }),
       afterWrite: { mode: "auto" },
       writeOptions: {
@@ -292,31 +349,27 @@ async function setupUnderOwner(opts: SetupOptions | undefined, runtime: RuntimeE
     );
   }
 
-  const ws = await (
-    await import("../agents/workspace.js")
-  ).ensureAgentWorkspace({
-    dir: workspace,
-    ensureBootstrapFiles: !plan.skipBootstrap,
-    skipOptionalBootstrapFiles: plan.skipOptionalBootstrapFiles,
-  });
   if (!opts?.json) {
-    runtime.log(`Workspace OK: ${shortenHomePath(ws.dir)}`);
+    runtime.log(
+      `Workspace OK: ${displayPath(workspaceDir)} (${STARTER_FILES_NOTE[plan.starterFiles]})`,
+    );
   }
 
   const sessionsDir = await ensureSessionsDir(selectedAgentId);
+  const { provisionDefaultProactiveJob } = await import("../cron/default-proactive-job.js");
+  await provisionDefaultProactiveJob(next, selectedAgentId);
+  const { initializeFreshDaemonRuntimePinMigration } =
+    await import("../infra/state-migrations.daemon-runtime-pins.js");
+  initializeFreshDaemonRuntimePinMigration(process.env);
   finishSetup(opts, runtime, {
     configPath,
     configStatus: plan.configChanged ? (snapshot.exists ? "updated" : "created") : "unchanged",
-    workspaceDir: ws.dir,
+    workspaceDir,
     sessionsDir,
+    starterFiles: plan.starterFiles,
   });
 }
 
-/**
- * A running Gateway owns config, the state database and workspace setup state. Setup sends
- * only its config change, as the offline writer would save it, through config.patch. The
- * Gateway seeds the workspace when the agent first runs.
- */
 async function setupWithGatewayOwner(
   opts: SetupOptions | undefined,
   runtime: RuntimeEnv,
@@ -364,7 +417,11 @@ async function setupWithGatewayOwner(
     });
     configChanged = !isDeepStrictEqual(change.previous, change.next);
     if (configChanged) {
-      restartHint = await commit(change);
+      const committed = await commit(change);
+      restartHint = committed.hint;
+      for (const warning of committed.warnings) {
+        runtime.error(warning);
+      }
     }
   }
   if (!opts?.json) {
@@ -378,7 +435,7 @@ async function setupWithGatewayOwner(
       runtime.log(restartHint);
     }
     runtime.log(
-      `Workspace: ${shortenHomePath(resolveUserPath(plan.workspace))} (owned by the running Gateway, which seeds missing files on the agent's first run)`,
+      `Workspace: ${displayPath(resolveUserPath(plan.workspace))} (owned by the running Gateway; ${STARTER_FILES_NOTE[plan.starterFiles]})`,
     );
   }
   finishSetup(opts, runtime, {
@@ -386,6 +443,7 @@ async function setupWithGatewayOwner(
     configStatus: configChanged ? "updated" : "unchanged",
     workspaceDir: resolveUserPath(plan.workspace),
     sessionsDir: await ensureSessionsDir(plan.selectedAgentId),
+    starterFiles: plan.starterFiles,
   });
 }
 
@@ -404,13 +462,14 @@ function finishSetup(
     configStatus: "created" | "updated" | "unchanged";
     workspaceDir: string;
     sessionsDir: string;
+    starterFiles: StarterFiles;
   },
 ): void {
   if (opts?.json) {
     writeRuntimeJson(runtime, { ok: true, ...result });
     return;
   }
-  runtime.log(`Sessions OK: ${shortenHomePath(result.sessionsDir)}`);
+  runtime.log(`Sessions OK: ${displayPath(result.sessionsDir)}`);
   runtime.log("");
   runtime.log("Setup complete: config, workspace, and session directories are ready.");
   runtime.log(`Next guided path: ${formatCliCommand("openclaw onboard")}.`);

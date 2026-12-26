@@ -3,11 +3,14 @@ import { safeParseJson } from "@openclaw/normalization-core/json-coercion";
 import { asNullableObjectRecord } from "@openclaw/normalization-core/record-coerce";
 import { normalizeOptionalString } from "@openclaw/normalization-core/string-coerce";
 import { getRuntimeConfig } from "../config/io.js";
+import { getRuntimeConfigSnapshotMetadata } from "../config/runtime-snapshot.js";
+import { acquireSessionActorStorage } from "../config/sessions/session-actor-storage-acquisition.js";
 import {
-  acquireSessionActorStorage,
   captureSessionActorStorageOwner,
   runWithSessionActorStorage,
 } from "../config/sessions/session-actor-storage-binding.js";
+import { pruneMapToMaxSize } from "../infra/map-size.js";
+import { truncateUtf16WithEllipsis } from "../shared/text-truncate.js";
 import type {
   NodeEvent,
   NodeEventHandlerOptions,
@@ -42,7 +45,23 @@ export function parseNodeEventPayload(payloadJSON?: string | null): Record<strin
   return payloadJSON ? asNullableObjectRecord(safeParseJson(payloadJSON)) : null;
 }
 
-/** Keep prepared private authority and every accepted consumer with the captured actor. */
+export function compactNodeEventText(raw: string, maxChars: number) {
+  return truncateUtf16WithEllipsis(raw.replace(/\s+/g, " ").trim(), maxChars);
+}
+
+export function captureNodeEventConfig() {
+  const cfg = getRuntimeConfig();
+  const publication = getRuntimeConfigSnapshotMetadata();
+  return {
+    cfg,
+    assertCurrent: () => {
+      if (getRuntimeConfigSnapshotMetadata() !== publication) {
+        throw new Error("Node event configuration changed during preparation");
+      }
+    },
+  };
+}
+
 export async function withNodeEventSessionSource(
   evt: NodeEvent,
   opts: NodeEventHandlerOptions | undefined,
@@ -93,12 +112,12 @@ export async function withNodeEventSessionSource(
           current?.agentHarnessId !== entry.agentHarnessId ||
           !isDeepStrictEqual(current?.delivery, entry.delivery)
         ) {
-          throw new Error("Node event session authority changed");
+          throw new Error("Node event session changed. Retry the event.");
         }
       };
       const pending: Promise<unknown>[] = [];
       try {
-        return await consume(
+        const result = await consume(
           {
             ...opts,
             isConnectionCurrent: async () => {
@@ -122,6 +141,10 @@ export async function withNodeEventSessionSource(
             pending,
           },
         );
+        if (result) {
+          opts?.onResult?.(result);
+        }
+        return result;
       } finally {
         for (const work of pending) {
           await Promise.allSettled([work]);
@@ -131,4 +154,23 @@ export async function withNodeEventSessionSource(
   } finally {
     await binding.actor.release();
   }
+}
+
+export function pruneBoundedTimestampMap(
+  map: Map<string, number>,
+  params: { now: number; ttlMs: number; maxEntries: number },
+) {
+  if (map.size <= params.maxEntries) {
+    return;
+  }
+  const cutoff = params.now - params.ttlMs;
+  for (const [key, ts] of map) {
+    if (ts < cutoff) {
+      map.delete(key);
+    }
+    if (map.size <= params.maxEntries) {
+      return;
+    }
+  }
+  pruneMapToMaxSize(map, params.maxEntries);
 }

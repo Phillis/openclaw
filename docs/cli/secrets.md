@@ -60,6 +60,7 @@ Naming and value rules:
 
 - Names must match `^[A-Z][A-Z0-9_]{0,127}$`.
 - Values are limited to 64 KiB (65,536 UTF-8 bytes). An oversized value exits `2` whether it arrives from stdin, `--value`, or `--value-file`.
+- File and stdin inputs must be valid UTF-8. Malformed input exits `2` before changing the store; convert a backup of the input to UTF-8 before retrying.
 - A `secret` entry may not be empty, because an empty credential cannot be diagnosed later. `get` refuses secret kinds, and listings mask them. `env` entries may be empty.
 - Known redaction placeholders such as `__OPENCLAW_REDACTED__` cannot be stored as values. CLI `set` and `import` skip redacted inputs for existing usable entries with an explicit unchanged message; a placeholder without a usable existing entry exits `2`.
 - `--kind secret|env` explicitly changes an entry's kind. Otherwise `set` and `import` preserve the entry's current kind when saving, including protection changes made while input or confirmation is pending. Only new names use automatic detection: names ending in a common credential suffix such as `_API_KEY`, `_TOKEN`, `_PASSWORD`, `_PRIVATE_KEY`, or `_SECRET` become `secret`, and other names become `env`.
@@ -178,7 +179,7 @@ Scans OpenClaw state for:
 
 The `.env` scan covers the effective state directory and the directory containing the active config. When both paths name the same file, it is scanned once.
 
-Sensitive provider header detection is name-heuristic based: it flags headers whose name matches common auth/credential fragments (`authorization`, `x-api-key`, `token`, `secret`, `password`, `credential`).
+Sensitive provider header detection is name-heuristic based: it flags headers whose name matches common auth/credential fragments (`authorization`, `api-key`, `apikey`, `subscription-key`, `token`, `secret`, `password`, `credential`).
 
 Doctor and secrets audit share the plaintext classification for `openclaw.json`. Known non-secret provider API-key markers such as `ollama-local`, SecretRefs, and non-sensitive provider headers do not produce plaintext warnings. Real plaintext keys still do.
 
@@ -256,15 +257,18 @@ openclaw secrets apply --from /tmp/openclaw-secrets-plan.json --json
 What `apply` may update:
 
 - `openclaw.json` (SecretRef targets + provider upserts/deletes)
-- auth profile store (provider-target scrubbing)
-- legacy `auth.json` residues
+- auth profile store (explicit targets and provider-target scrubbing of profiles with valid replacement refs)
 - `.env` files in the effective state and active-config directories, for known secret keys whose values were migrated
 
 Plan contract details (allowed target paths, validation rules, failure semantics): [Secrets Apply Plan Contract](/gateway/secrets-plan-contract).
 
 ### Why no rollback backups
 
-`secrets apply` intentionally does not write rollback backups containing old plaintext values. Safety comes from strict preflight plus atomic-ish apply, with best-effort in-memory restore on failure.
+`secrets apply` skips config backups so it doesn't save another copy of the old key. This also applies to files loaded with `$include`. OpenClaw checks the plan before writing and tries to restore changes if a write fails. If OpenClaw can't confirm that it restored the config, it keeps the account and `.env` changes that the new config may need.
+
+Before applying the plan, OpenClaw warns that no config backup will be made and lists existing `.bak`, numbered `.bak`, and `.last-good` files that still contain the keys being moved. It never prints the key values and leaves those files unchanged. Rotate the affected keys with your provider and update the secrets that your references use. Check manual copies and archives separately. `secrets audit` doesn't scan these backups.
+
+Dry runs include these warnings without writing. With `--json`, apply prints the advance warnings to stderr and keeps stdout as a single JSON result.
 
 <a id="example" />
 

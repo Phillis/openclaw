@@ -1,4 +1,3 @@
-// Register process and coordinator mocks before the boundary imports their owners.
 // oxfmt-ignore
 import { useManagedServiceHandoffLifecycleFixture } from "./update-managed-service-handoff-fixture.test-support.js";
 import { expect, it } from "vitest";
@@ -7,11 +6,68 @@ const { runManagedServiceManagerBoundary: runBoundary } =
   useManagedServiceHandoffLifecycleFixture(true);
 const itUnix = it.runIf(process.platform !== "win32");
 
+itUnix.each(["http-only", "missing-read-scope"] as const)(
+  "does not call an interrupted update recovered without an authenticated health RPC (%s)",
+  async (gatewayHealth) => {
+    const result = await runBoundary("systemd", {
+      ledger: true,
+      controlDisconnect: "transferred",
+      interruptedUpdate: "after",
+      gatewayHealth,
+      helperExitCode: 1,
+    });
+    expect(result.state, result.log).toMatchObject({
+      postCoreRepaired: true,
+      healthProbed: true,
+      expectedVersion: "2.0.0",
+    });
+    expect(result.run, result.log).toMatchObject({
+      status: "failed",
+      phase: "finished",
+      verification: { settled: false },
+    });
+  },
+);
+
+itUnix("uses the verified installed writer when post-core repair migrates then fails", async () => {
+  const result = await runBoundary("systemd", {
+    ledger: true,
+    controlDisconnect: "transferred",
+    interruptedUpdate: "after",
+    finalizeFailure: true,
+    helperExitCode: 1,
+  });
+  expect(result.state.postCoreRepaired, result.log).toBe(true);
+  expect(result.state.restored).toBeUndefined();
+  expect(result.run, result.log).toMatchObject({ status: "failed", phase: "finished" });
+  expect(result.log).toContain("post-core repair did not complete");
+  expect(result.log).not.toMatch(/no such column|failed to finalize update run/);
+});
+
+itUnix.each(["before-recovery", "service-inspection"] as const)(
+  "does not restart an operator-stopped replacement recorded at %s",
+  async (operatorRestart) => {
+    const result = await runBoundary("systemd", {
+      ledger: true,
+      controlDisconnect: "transferred",
+      interruptedUpdate: operatorRestart === "before-recovery" ? "after" : "before",
+      operatorRestart,
+      helperExitCode: 1,
+    });
+    expect(result.state.operatorRestartError, JSON.stringify(result.state)).toBeUndefined();
+    expect(result.log).toContain("update command exited code=null signal=SIGKILL");
+    expect(result.state.restored, result.log).toBeUndefined();
+    expect(result.state.guardedRestart).toBeUndefined();
+    expect(result.state.postCoreRepaired, result.log).toBeUndefined();
+    expect(result.log).toMatch(/stop intent was superseded/);
+    expect(result.run, result.log).toMatchObject({ status: "failed", phase: "finished" });
+  },
+);
+
 itUnix.each([
-  ...(["before", "prepared", "publishing", "after"] as const).map((interruptedUpdate) => ({
-    interruptedUpdate,
-    updaterStopped: undefined,
-  })),
+  ...(["before", "prepared", "exchanging", "publishing", "after"] as const).map(
+    (interruptedUpdate) => ({ interruptedUpdate, updaterStopped: undefined }),
+  ),
   { interruptedUpdate: "before" as const, updaterStopped: "legacy" as const },
   ...(["before", "publishing", "after"] as const).map((interruptedUpdate) => ({
     interruptedUpdate,
@@ -37,6 +93,7 @@ itUnix.each([
     expect(result.run, result.log).toMatchObject({
       status: forward ? "succeeded" : "rolled-back",
       phase: "finished",
+      verification: { settled: true, runningVersion: forward ? "2.0.0" : "1.0.0" },
     });
     expect(result.publication).toEqual({
       installedVersion: forward ? "2.0.0" : "1.0.0",
@@ -54,6 +111,71 @@ itUnix.each([
     }
   },
 );
+
+itUnix.each(["killed", "exits"] as const)(
+  "recovers after SIGKILL when the candidate worker held the child lease (%s)",
+  async (candidateWorker) => {
+    const result = await runBoundary("systemd", {
+      ledger: true,
+      controlDisconnect: "transferred",
+      interruptedUpdate: "after",
+      candidateWorker,
+      helperExitCode: 0,
+    });
+    expect(result.log).not.toContain("lease binding was lost");
+    expect(result.state, result.log).toMatchObject({
+      restored: true,
+      healthProbed: true,
+      expectedVersion: "2.0.0",
+      postCoreRepaired: true,
+    });
+    expect(result.run, result.log).toMatchObject({
+      status: "succeeded",
+      phase: "finished",
+      verification: { settled: true, runningVersion: "2.0.0" },
+    });
+  },
+);
+
+itUnix.each([
+  { interruptedUpdate: "after", forward: true },
+  { interruptedUpdate: "prepared", forward: false },
+] as const)(
+  "recovers a finalizer stopped at its deadline at $interruptedUpdate publication",
+  async ({ interruptedUpdate, forward }) => {
+    const result = await runBoundary("systemd", {
+      ledger: true,
+      controlDisconnect: "transferred",
+      interruptedUpdate,
+      finalizerTimeout: true,
+      helperExitCode: forward ? 0 : 1,
+    });
+    expect(result.log).toContain("update command exited code=1 signal=null");
+    expect(result.state, result.log).toMatchObject({
+      restored: true,
+      healthProbed: true,
+      expectedVersion: forward ? "2.0.0" : "1.0.0",
+    });
+    expect(result.run, result.log).toMatchObject({
+      status: forward ? "succeeded" : "rolled-back",
+      phase: "finished",
+      verification: { settled: true, runningVersion: forward ? "2.0.0" : "1.0.0" },
+    });
+  },
+);
+
+itUnix("recovers past an earlier false mark that post-core repair verifies", async () => {
+  const result = await runBoundary("systemd", {
+    ledger: true,
+    controlDisconnect: "transferred",
+    interruptedUpdate: "after",
+    olderMark: true,
+    helperExitCode: 0,
+  });
+  expect(result.state, result.log).toMatchObject({ restored: true, postCoreRepaired: true });
+  expect(result.run, result.log).toMatchObject({ status: "succeeded", phase: "finished" });
+  expect(result.log).not.toContain("data at risk");
+});
 
 itUnix(
   "keeps the Gateway stopped with terminal guidance after recorded data risk and SIGKILL",
@@ -78,70 +200,6 @@ itUnix(
     expect(result.log).toContain("openclaw update repair and openclaw gateway status --deep");
     expect(result.log).not.toMatch(
       /unverified installed runtime executed|Cannot find module|ERR_MODULE_NOT_FOUND|failed to finalize update run/,
-    );
-  },
-);
-
-itUnix.each(["systemd", "launchd"] as const)(
-  "preserves an operator stop after the helper parked and the updater started %s",
-  async (kind) => {
-    const result = await runBoundary(kind, {
-      ledger: true,
-      controlDisconnect: "transferred",
-      interruptedUpdate: "operator-stop",
-      helperExitCode: 1,
-    });
-    expect(result.state.restored, result.log).toBeUndefined();
-    expect(result.state.postCoreRepaired, result.log).toBeUndefined();
-    expect(result.log).toContain("Gateway stop intent was superseded by a later running service");
-    expect(result.run, result.log).toMatchObject({ status: "failed", phase: "finished" });
-  },
-);
-
-itUnix.each(["finalize-failure", "post-finalize-risk"] as const)(
-  "records failure through the verified installed runtime after %s",
-  async (interruptedUpdate) => {
-    const result = await runBoundary("systemd", {
-      ledger: true,
-      controlDisconnect: "transferred",
-      interruptedUpdate,
-      helperExitCode: 1,
-    });
-    expect(result.state, result.log).toMatchObject({
-      postCoreRepaired: true,
-      installedTerminalWriter: true,
-    });
-    expect(result.state.restored, result.log).toBeUndefined();
-    expect(result.run, result.log).toMatchObject({ status: "failed", phase: "finished" });
-    expect(result.log).toContain(
-      interruptedUpdate === "finalize-failure"
-        ? "Interrupted update post-core repair did not complete"
-        : "Installed generation changed or data risk was recorded during post-core repair",
-    );
-    expect(result.log).not.toContain("failed to finalize update run");
-  },
-);
-
-itUnix(
-  "recovers through the installed runtime after the candidate advances the schema",
-  async () => {
-    const result = await runBoundary("systemd", {
-      ledger: true,
-      controlDisconnect: "transferred",
-      interruptedUpdate: "schema-advance",
-      helperExitCode: 0,
-    });
-    expect(result.log).toContain("update command exited code=null signal=SIGKILL");
-    expect(result.log).toContain("staged runtime cannot open the advanced state schema");
-    expect(result.state, result.log).toMatchObject({
-      installedSchemaReader: true,
-      postCoreRepaired: true,
-      restored: true,
-      expectedVersion: "2.0.0",
-    });
-    expect(result.run, result.log).toMatchObject({ status: "succeeded", phase: "finished" });
-    expect(result.log).not.toMatch(
-      /Cannot find module|ERR_MODULE_NOT_FOUND|failed to finalize update run/,
     );
   },
 );

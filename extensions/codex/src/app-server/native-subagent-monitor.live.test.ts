@@ -1,10 +1,9 @@
-// Live proof for Codex native subagent monitoring against a real app-server:
-// spawned-child lineage, detached completion delivery, and repeated follow-ups.
 import fs from "node:fs/promises";
 import path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { createDeferred } from "openclaw/plugin-sdk/extension-shared";
+import { createAgentHarnessCompletionScopeForTest } from "openclaw/plugin-sdk/plugin-test-runtime";
 import { withTempDir } from "openclaw/plugin-sdk/test-env";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import {
@@ -12,10 +11,13 @@ import {
   terminateCodexBackgroundTerminals,
 } from "./attempt-client-cleanup.js";
 import type { CodexAppServerClient } from "./client.js";
-import { resolveCodexAppServerRuntimeOptions } from "./config.js";
 import { setManagedCodexPluginRoot } from "./managed-binary.js";
 import { codexNativeSubagentMonitorRuntime } from "./native-subagent-monitor.js";
-import { codexNativeSubagentNotifications } from "./native-subagent-notification.js";
+import {
+  createNativeSubagentClientOptions,
+  createNativeSubagentThreadParams,
+} from "./native-subagent-monitor.live.test-support.js";
+import { readCodexNativeSubagentNotification } from "./native-subagent-notification.js";
 import type { JsonObject } from "./protocol.js";
 import { isJsonObject } from "./protocol.js";
 import { createIsolatedCodexAppServerClient } from "./shared-client.js";
@@ -91,20 +93,9 @@ describeLive("codex native subagent monitor live", () => {
     await withTempDir("openclaw-codex-native-followup-", async (root) => {
       const workspace = path.join(root, "workspace");
       await fs.mkdir(workspace, { recursive: true });
-      const options = resolveCodexAppServerRuntimeOptions({
-        pluginConfig: { appServer: { homeScope: "user" } },
-        env: {},
-      });
-      const client = await createIsolatedCodexAppServerClient({
-        startOptions: {
-          ...options.start,
-          env: { CODEX_HOME: path.join(root, "codex-home") },
-          clearEnv: ["CODEX_API_KEY", "OPENAI_API_KEY"],
-        },
-        agentDir: path.join(root, "agent"),
-        authProfileId: null,
-        timeoutMs: 120_000,
-      });
+      const client = await createIsolatedCodexAppServerClient(
+        createNativeSubagentClientOptions(root),
+      );
       try {
         await client.request(
           "account/login/start",
@@ -113,15 +104,7 @@ describeLive("codex native subagent monitor live", () => {
         );
         const started = await client.request(
           "thread/start",
-          {
-            model: "gpt-5.5",
-            cwd: workspace,
-            approvalPolicy: "never",
-            sandbox: "read-only",
-            threadSource: "user",
-            experimentalRawEvents: true,
-            config: { "features.multi_agent": true },
-          },
+          createNativeSubagentThreadParams(workspace),
           { timeoutMs: 120_000 },
         );
         const parentThreadId = started.thread.id;
@@ -181,10 +164,10 @@ describeLive("codex native subagent monitor live", () => {
           monitor.registerParent({
             parentThreadId,
             requesterSessionKey: "live:followup",
-            completionScope: {
+            completionScope: createAgentHarnessCompletionScopeForTest({
               requesterSessionKey: "live:followup",
               requesterAgentId: "live",
-            },
+            }),
             agentId: "live",
             claimDirectChild: () => {
               claims[owner] += 1;
@@ -267,20 +250,9 @@ describeLive("codex native subagent monitor live", () => {
     await withTempDir("openclaw-codex-native-reused-stop-", async (root) => {
       const workspace = path.join(root, "workspace");
       await fs.mkdir(workspace, { recursive: true });
-      const options = resolveCodexAppServerRuntimeOptions({
-        pluginConfig: { appServer: { homeScope: "user" } },
-        env: {},
-      });
-      const client = await createIsolatedCodexAppServerClient({
-        startOptions: {
-          ...options.start,
-          env: { CODEX_HOME: path.join(root, "codex-home") },
-          clearEnv: ["CODEX_API_KEY", "OPENAI_API_KEY"],
-        },
-        agentDir: path.join(root, "agent"),
-        authProfileId: null,
-        timeoutMs: 120_000,
-      });
+      const client = await createIsolatedCodexAppServerClient(
+        createNativeSubagentClientOptions(root),
+      );
       const releasePriorDelivery = createDeferred<void>();
       try {
         await client.request(
@@ -290,15 +262,7 @@ describeLive("codex native subagent monitor live", () => {
         );
         const started = await client.request(
           "thread/start",
-          {
-            model: "gpt-5.5",
-            cwd: workspace,
-            approvalPolicy: "never",
-            sandbox: "read-only",
-            threadSource: "user",
-            experimentalRawEvents: true,
-            config: { "features.multi_agent": true },
-          },
+          createNativeSubagentThreadParams(workspace),
           { timeoutMs: 120_000 },
         );
         const parentThreadId = started.thread.id;
@@ -378,7 +342,10 @@ describeLive("codex native subagent monitor live", () => {
             requesterSessionKey: sessionKey,
             requesterTurnRunId,
             requestCustody,
-            completionScope: { requesterSessionKey: sessionKey, requesterAgentId: "live" },
+            completionScope: createAgentHarnessCompletionScopeForTest({
+              requesterSessionKey: sessionKey,
+              requesterAgentId: "live",
+            }),
             historyOwner: {
               parentThreadId,
               sessionId,
@@ -567,24 +534,9 @@ describeLive("codex native subagent monitor live", () => {
       traceNativeLive("detached-scenario-start");
       let client: CodexAppServerClient | undefined;
       try {
-        const codexHome = path.join(root, "codex-home");
         const workspace = path.join(root, "workspace");
         await fs.mkdir(workspace, { recursive: true });
-        const runtime = resolveCodexAppServerRuntimeOptions({
-          pluginConfig: { appServer: { homeScope: "user" } },
-          env: {},
-        });
-        const startOptions = {
-          ...runtime.start,
-          env: { CODEX_HOME: codexHome },
-          clearEnv: ["CODEX_API_KEY", "OPENAI_API_KEY"],
-        };
-        client = await createIsolatedCodexAppServerClient({
-          startOptions,
-          agentDir: path.join(root, "agent"),
-          authProfileId: null,
-          timeoutMs: 120_000,
-        });
+        client = await createIsolatedCodexAppServerClient(createNativeSubagentClientOptions(root));
         traceNativeLive("app-server-ready");
         await client.request(
           "account/login/start",
@@ -617,7 +569,9 @@ describeLive("codex native subagent monitor live", () => {
             item?.type === "function_call_output" &&
             typeof item.call_id === "string" &&
             waitCalls.has(item.call_id);
-          const receipts = codexNativeSubagentNotifications.deliveredAgentPaths(notification);
+          const receipts = readCodexNativeSubagentNotification(notification).receipts.map(
+            (receipt) => receipt.agentPath,
+          );
           if (
             notification.method === "turn/started" ||
             notification.method === "turn/completed" ||
@@ -644,15 +598,7 @@ describeLive("codex native subagent monitor live", () => {
 
         const started = await client.request(
           "thread/start",
-          {
-            model: "gpt-5.5",
-            cwd: workspace,
-            approvalPolicy: "never",
-            sandbox: "read-only",
-            threadSource: "user",
-            experimentalRawEvents: true,
-            config: { "features.multi_agent": true },
-          },
+          createNativeSubagentThreadParams(workspace),
           { timeoutMs: 120_000 },
         );
         parentThreadId = started.thread.id;
@@ -662,17 +608,16 @@ describeLive("codex native subagent monitor live", () => {
         const registration = {
           parentThreadId,
           requesterSessionKey,
-          completionScope: { requesterSessionKey, requesterAgentId: "live" },
+          completionScope: createAgentHarnessCompletionScopeForTest({
+            requesterSessionKey,
+            requesterAgentId: "live",
+          }),
           agentId: "live",
         };
         const streamed = createDeliveryRecorder();
         const monitor = new CodexNativeSubagentMonitor(client as never, streamed.runtime);
         const parentRegistration = await monitor.registerParent(registration);
 
-        // Detached-child scenario: the parent replies immediately while the
-        // child still owes its own model round (plus a sleep for margin), so
-        // the parent turn completes first, like an OpenClaw run cleaning up
-        // after yield while its native subagent is still working.
         traceNativeLive("parent-turn-start-request", { parentThreadId });
         const turn = await client.request(
           "turn/start",
@@ -711,7 +656,6 @@ describeLive("codex native subagent monitor live", () => {
         expect(delivery.result).toMatch(/BANANA42/iu);
         expect(delivery.childSessionId).toBe(childThreadId);
 
-        // Canonical protocol shape: lineage plus terminal turn from history.
         const read = await client.request(
           "thread/read",
           { threadId: childThreadId, includeTurns: true },

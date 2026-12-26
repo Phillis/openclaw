@@ -137,16 +137,16 @@ Matrix live implementations live under
 `extensions/qa-lab/src/live-transports/matrix/scenarios/`.
 
 The adapter provisions a disposable Tuwunel homeserver in Docker (default image
-`ghcr.io/matrix-construct/tuwunel:v1.8.3`, pinned to its multi-architecture OCI
+`ghcr.io/matrix-construct/tuwunel:v1.9.3`, pinned to its multi-architecture OCI
 index digest; server name `matrix-qa.test`, Docker-assigned host port), registers
 temporary driver, SUT, and observer users, seeds the required rooms, and records the
 redacted request/response boundary. It then runs the real Matrix plugin inside
 a child QA gateway scoped to that transport (no `qa-channel`) and tears the
 environment down.
 
-The v1.8.3 GHCR index resolves to
-`sha256:699fa9971c174e01c884abad8d1a3cfb2fe518e1a71f1fa16ea9dedf11873d74`.
-`docker buildx imagetools inspect ghcr.io/matrix-construct/tuwunel:v1.8.3`
+The v1.9.3 GHCR index resolves to
+`sha256:678b7f5350e06a41614444497c587da9dddf66767e4068a27480402f3c1367d0`.
+`docker buildx imagetools inspect ghcr.io/matrix-construct/tuwunel:v1.9.3`
 reports manifests for `linux/arm64`, `linux/amd64`, `linux/amd64/v2`, and
 `linux/amd64/v3`.
 
@@ -170,10 +170,8 @@ disposable users locally, so it does not accept `--credential-source` or
 `--credential-role`. Override the homeserver image with
 `OPENCLAW_QA_MATRIX_TUWUNEL_IMAGE`; tune negative no-reply assertions with
 `OPENCLAW_QA_MATRIX_NO_REPLY_WINDOW_MS` (default `8000`, clamped to the active
-scenario timeout). The single-shot command normally forces a clean exit after
-artifacts flush because Matrix crypto native handles can outlive cleanup; set
-`OPENCLAW_QA_MATRIX_DISABLE_FORCE_EXIT=1` only for a direct test harness that
-needs the command to return instead.
+scenario timeout). The single-shot command exits normally after artifacts
+flush; errors are reported through the standard error path and set exit code 1.
 
 Each run writes the normal QA Lab artifacts under the selected output
 directory: `qa-suite-report.md`, `qa-suite-summary.json`, and

@@ -1,5 +1,3 @@
-// Transcript echo delivery uses durable identity for eligible Telegram messages
-// and otherwise sends best-effort preflight audio transcripts.
 import { createHash } from "node:crypto";
 import { normalizeLowercaseStringOrEmpty } from "@openclaw/normalization-core/string-coerce";
 import type { MsgContext } from "../auto-reply/templating.js";
@@ -8,12 +6,11 @@ import { logVerbose, shouldLogVerbose } from "../globals.js";
 import { createLazyRuntimeModule } from "../shared/lazy-runtime.js";
 import { isDeliverableMessageChannel } from "../utils/message-channel.js";
 
-// The message runtime is heavy and only needed when echo delivery actually
-// proceeds to a deliverable channel.
 const loadMessageRuntime = createLazyRuntimeModule(() => import("../channels/message/runtime.js"));
 
-/** Default operator-visible transcript echo format for preflight audio transcription. */
 export const DEFAULT_ECHO_TRANSCRIPT_FORMAT = '📝 "{transcript}"';
+
+export { formatAudioTranscriptForAgent } from "../shared/audio-transcript.js";
 
 const TELEGRAM_TRANSCRIPT_ECHO_INTENT_PREFIX = "transcript-echo:v1:";
 const TELEGRAM_TRANSCRIPT_ECHO_COMPLETION_RETENTION = {
@@ -22,36 +19,6 @@ const TELEGRAM_TRANSCRIPT_ECHO_COMPLETION_RETENTION = {
   maxEntries: 2_000,
 } as const;
 
-function buildTelegramTranscriptEchoIntentId(params: {
-  accountId?: string;
-  to: string;
-  messageSid?: string;
-}): string | undefined {
-  const accountId = params.accountId?.trim();
-  const chatId = params.to
-    .trim()
-    .replace(/^telegram:/iu, "")
-    .replace(/^(?:group|user):/iu, "")
-    .replace(/:(?:direct-)?topic:[^:]+$/iu, "")
-    .trim()
-    .toLowerCase();
-  const messageSid = params.messageSid?.trim();
-  if (!accountId || !chatId || /\s/u.test(chatId) || !messageSid) {
-    return undefined;
-  }
-
-  const identity = JSON.stringify([accountId, chatId, messageSid]);
-  const digest = createHash("sha256").update(identity).digest("hex");
-  return `${TELEGRAM_TRANSCRIPT_ECHO_INTENT_PREFIX}${digest}`;
-}
-
-function formatEchoTranscript(transcript: string, format: string): string {
-  // Function replacer keeps `$` sequences in the transcript literal instead of
-  // being parsed as String.prototype.replace substitution patterns.
-  return format.replace("{transcript}", () => transcript);
-}
-
-/** Sends a transcript echo back to the originating deliverable chat. */
 export async function sendTranscriptEcho(params: {
   ctx: MsgContext;
   cfg: OpenClawConfig;
@@ -81,16 +48,29 @@ export async function sendTranscriptEcho(params: {
     return;
   }
 
-  const text = formatEchoTranscript(transcript, params.format ?? DEFAULT_ECHO_TRANSCRIPT_FORMAT);
-
-  const deliveryIntentId =
-    normalizedChannel === "telegram"
-      ? buildTelegramTranscriptEchoIntentId({
-          accountId: ctx.AccountId,
-          to,
-          messageSid: ctx.MessageSid,
-        })
-      : undefined;
+  const text = (params.format ?? DEFAULT_ECHO_TRANSCRIPT_FORMAT).replace(
+    "{transcript}",
+    () => transcript,
+  );
+  let deliveryIntentId: string | undefined;
+  if (normalizedChannel === "telegram") {
+    const echoAccountId = ctx.AccountId;
+    const echoMessageSid = ctx.MessageSid;
+    const accountId = echoAccountId?.trim();
+    const chatId = to
+      .trim()
+      .replace(/^telegram:/iu, "")
+      .replace(/^(?:group|user):/iu, "")
+      .replace(/:(?:direct-)?topic:[^:]+$/iu, "")
+      .trim()
+      .toLowerCase();
+    const messageSid = echoMessageSid?.trim();
+    if (accountId && chatId && !/\s/u.test(chatId) && messageSid) {
+      const identity = JSON.stringify([accountId, chatId, messageSid]);
+      const digest = createHash("sha256").update(identity).digest("hex");
+      deliveryIntentId = `${TELEGRAM_TRANSCRIPT_ECHO_INTENT_PREFIX}${digest}`;
+    }
+  }
 
   try {
     const { sendDurableMessageBatchCore } = await loadMessageRuntime();

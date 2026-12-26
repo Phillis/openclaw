@@ -5,14 +5,12 @@ import { appendSessionTranscriptMessageByIdentityStrict } from "openclaw/plugin-
 import type { CodexNativeSubagentHistoryOwner } from "./native-subagent-history-owner.js";
 import type { CodexNativeSubagentAssignmentStore } from "./native-subagent-pending-assignments.js";
 import type { CodexNativeSubagentSubmissionStore } from "./native-subagent-submission.js";
-import { matchesCodexNativeSubagentSubmissionBinding } from "./session-binding-record.js";
 import type {
   CodexAppServerBindingIdentity,
   CodexAppServerBindingStore,
   CodexBindingAuthority,
 } from "./session-binding.js";
 
-/** Accepted child writes retain the captured parent lifecycle beyond foreground settlement. */
 export function createNativeSubagentSessionAuthority(
   parent: Awaited<ReturnType<typeof captureSessionEntryCurrentCheckAsync>> | undefined,
 ): CodexBindingAuthority | undefined {
@@ -29,20 +27,14 @@ export function createNativeSubagentSessionAuthority(
 
 export function createNativeSubagentAssignmentStore(params: {
   bindingStore: CodexAppServerBindingStore;
+  assertBindingCurrent: () => void;
   identity: CodexAppServerBindingIdentity;
   owner: CodexNativeSubagentHistoryOwner;
-  assertLifecycleCurrent?: () => void;
   assertLifecycleCurrentAsync?: () => Promise<void>;
   authority?: CodexBindingAuthority;
 }): CodexNativeSubagentAssignmentStore {
   const { bindingStore, identity, owner } = params;
-  const assertCurrent = () => {
-    params.assertLifecycleCurrent?.();
-    const binding = bindingStore.read(identity);
-    if (!binding || !matchesCodexNativeSubagentSubmissionBinding(binding, owner)) {
-      throw new Error("Native assignment binding is no longer current.");
-    }
-  };
+  const assertCurrent = params.assertBindingCurrent;
   const assertCurrentAsync = async () => {
     await params.assertLifecycleCurrentAsync?.();
     assertCurrent();
@@ -50,27 +42,26 @@ export function createNativeSubagentAssignmentStore(params: {
   return {
     assertCurrent,
     assertCurrentAsync,
-    read: async () => {
+    read: async (childThreadId, onAcknowledged) => {
       const assignments =
-        (await bindingStore.readNativeSubagentAssignments?.(identity, owner)) ?? [];
+        (await bindingStore.readNativeSubagentAssignments?.(
+          identity,
+          owner,
+          childThreadId,
+          onAcknowledged,
+        )) ?? [];
       await assertCurrentAsync();
       return assignments;
     },
-    record: (assignment, assertSourceCurrent) =>
+    record: (assignment, assertSourceCurrent, condition) =>
       bindingStore.mutate(
         identity,
-        { kind: "record-native-subagent-assignment", owner, assignment },
-        () => {
-          assertCurrent();
-          assertSourceCurrent();
-        },
+        { kind: "record-native-subagent-assignment", owner, assignment, ...condition },
+        assertSourceCurrent,
         params.authority,
       ),
-    consume: async (assignment, assertSourceCurrent, undelivered) => {
-      const assertRetirementCurrent = () => {
-        assertCurrent();
-        assertSourceCurrent();
-      };
+    consume: async (assignment, assertSourceCurrent, reason) => {
+      const undelivered = reason && "status" in reason ? reason : undefined;
       const applied = await bindingStore.mutate(
         identity,
         {
@@ -78,8 +69,9 @@ export function createNativeSubagentAssignmentStore(params: {
           owner,
           assignment,
           ...(undelivered ? { undelivered: true } : {}),
+          ...(reason && !("status" in reason) ? reason : {}),
         },
-        assertRetirementCurrent,
+        assertSourceCurrent,
         params.authority,
       );
       if (applied && undelivered) {
@@ -104,7 +96,7 @@ export function createNativeSubagentAssignmentStore(params: {
               customType: "openclaw.system-note",
               display: true,
               content:
-                `Native subagent ${assignment.childThreadId} finished with status ${undelivered.status}, but its completion could not be delivered. Automatic delivery has stopped. Inspect its native Codex thread history${assignment.nativeTurnId ? ` at turn ${assignment.nativeTurnId}` : ""}; child session key: ${assignment.runId}.`.slice(
+                `A Codex subagent finished with status ${undelivered.status}, but its result couldn't be delivered to this chat, and OpenClaw has stopped trying. Its result is in the subagent's Codex thread history (thread ${assignment.childThreadId}${assignment.nativeTurnId ? `, turn ${assignment.nativeTurnId}` : ""}; child session key: ${assignment.runId}).`.slice(
                   0,
                   2_048,
                 ),
@@ -116,7 +108,6 @@ export function createNativeSubagentAssignmentStore(params: {
             throw new Error(`Native completion note was ${note.kind}.`);
           }
         } catch (error) {
-          // A failed notice must never restart the retired completion's delivery.
           embeddedAgentLog.warn("Could not persist native completion retirement note", {
             childSessionKey: assignment.runId,
             error: formatErrorMessage(error),
@@ -130,18 +121,14 @@ export function createNativeSubagentAssignmentStore(params: {
 
 export function createNativeSubagentSubmissionStore(params: {
   bindingStore: CodexAppServerBindingStore;
+  assertBindingCurrent: () => void;
   identity: CodexAppServerBindingIdentity;
   owner: CodexNativeSubagentHistoryOwner;
   assertLifecycleCurrentAsync: () => Promise<void>;
   authority?: CodexBindingAuthority;
 }): CodexNativeSubagentSubmissionStore {
   const { bindingStore, identity, owner } = params;
-  const assertCurrent = () => {
-    const current = bindingStore.read(identity);
-    if (!current || !matchesCodexNativeSubagentSubmissionBinding(current, owner)) {
-      throw new Error("Native submission binding is no longer current.");
-    }
-  };
+  const assertCurrent = params.assertBindingCurrent;
   return {
     assertCurrent,
     assertCurrentAsync: async () => {

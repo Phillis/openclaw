@@ -1,4 +1,3 @@
-/** Handles /mcp commands for showing and mutating configured MCP servers. */
 import {
   setConfiguredMcpServer,
   unsetConfiguredMcpServer,
@@ -16,18 +15,19 @@ import {
   deliverPrivateCommandReply,
   resolvePrivateCommandRouteTargets,
 } from "./commands-private-route.js";
+import { parseSlashCommandWithSetUnset } from "./commands-setunset.js";
 import type { CommandHandler, HandleCommandsParams } from "./commands-types.js";
-import { parseMcpCommand } from "./mcp-commands.js";
 
 const MCP_SHOW_PRIVATE_ROUTE_UNAVAILABLE =
-  "I couldn't find a private owner route for MCP configuration. Run /mcp show from an owner DM so sensitive server details are not posted in this chat.";
+  "OpenClaw couldn’t find a private chat with an owner for the MCP configuration. If you’re an owner, run /mcp show in a direct chat with OpenClaw.";
 const MCP_SHOW_PRIVATE_ROUTE_REPLIES = {
   delivered: "MCP server configuration is sensitive. I sent the details to the owner privately.",
   pending:
-    "MCP server configuration is sensitive. Private delivery is pending; I can't confirm receipt yet.",
+    "MCP server configuration is sensitive. OpenClaw can’t confirm private delivery to the owner yet.",
   suppressed:
     "MCP server configuration is sensitive. Private delivery was suppressed; no details were sent.",
-  failed: MCP_SHOW_PRIVATE_ROUTE_UNAVAILABLE,
+  failed:
+    "OpenClaw couldn’t send the MCP configuration to an owner privately. If you’re an owner, run /mcp show in a direct chat with OpenClaw.",
 };
 
 async function buildMcpShowReply(name?: string): Promise<ReplyPayload> {
@@ -76,9 +76,23 @@ async function deliverGroupMcpShowReplyPrivately(params: HandleCommandsParams, n
   return commandReply(MCP_SHOW_PRIVATE_ROUTE_REPLIES[outcome]);
 }
 
-/** Command handler for /mcp show/set/unset operations. */
 export const handleMcpCommand: CommandHandler = defineAuthorizedTextCommand(
-  { label: "/mcp", match: parseMcpCommand, ownerOnly: true },
+  {
+    label: "/mcp",
+    match: (raw) =>
+      parseSlashCommandWithSetUnset<{ action: "show"; name?: string }>({
+        raw,
+        slash: "/mcp",
+        usageMessage: "Usage: /mcp show|set|unset",
+        onKnownAction: (action, args) => {
+          if (action === "show" || action === "get") {
+            return { action: "show", name: args || undefined };
+          }
+          return undefined;
+        },
+      }),
+    ownerOnly: true,
+  },
   async (params, mcpCommand) => {
     const disabled = requireCommandFlagEnabled(params.cfg, {
       label: "/mcp",
@@ -108,8 +122,7 @@ export const handleMcpCommand: CommandHandler = defineAuthorizedTextCommand(
     }
 
     const mutation = {
-      name: mcpCommand.name,
-      assertCurrent: params.command.assertOwnerCurrent,
+      name: mcpCommand.path,
     };
     const result =
       mcpCommand.action === "set"
@@ -119,11 +132,11 @@ export const handleMcpCommand: CommandHandler = defineAuthorizedTextCommand(
       return commandReply(`⚠️ ${result.error}`);
     }
     if (mcpCommand.action === "set") {
-      return commandReply(`🔌 MCP server "${mcpCommand.name}" saved to ${result.path}.`);
+      return commandReply(`🔌 MCP server "${mcpCommand.path}" saved to ${result.path}.`);
     }
     if (!result.removed) {
-      return commandReply(`🔌 No MCP server named "${mcpCommand.name}" in ${result.path}.`);
+      return commandReply(`🔌 No MCP server named "${mcpCommand.path}" in ${result.path}.`);
     }
-    return commandReply(`🔌 MCP server "${mcpCommand.name}" removed from ${result.path}.`);
+    return commandReply(`🔌 MCP server "${mcpCommand.path}" removed from ${result.path}.`);
   },
 );

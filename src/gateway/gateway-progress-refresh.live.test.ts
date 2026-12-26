@@ -26,6 +26,7 @@ import {
   connectTestGatewayClient,
   ensurePairedTestGatewayClientIdentity,
 } from "./gateway-cli-backend.live-helpers.js";
+import { liveOpenAiApiKeyModels } from "./live-openai-models.test-support.js";
 
 const describeLive =
   isLiveTestEnabled() && process.env.OPENAI_API_KEY?.trim() ? describe : describe.skip;
@@ -43,8 +44,7 @@ type History = {
 };
 
 describeLive("progress refresh through the live embedded runtime", () => {
-  // Waived for 2026.9.7 by Peter's release decision; see #161083.
-  it.skip(
+  it(
     "steers the active parent and refreshes an idle card without resuming work or adding chat",
     async ({ signal: testSignal, onTestFinished }) => {
       const stopping = new AbortController();
@@ -131,7 +131,6 @@ describeLive("progress refresh through the live embedded runtime", () => {
                 async () => {
                   await body?.catch(() => {});
                 },
-                // A pending connection can hand off its client while the body unwinds.
                 stopClients,
                 async () => {
                   if (barrierReady) {
@@ -185,17 +184,7 @@ describeLive("progress refresh through the live embedded runtime", () => {
               exec: { host: "gateway", security: "full", ask: "off", notifyOnExit: false },
             },
             secrets: { providers: { default: { source: "env" } } },
-            models: {
-              mode: "merge",
-              providers: {
-                openai: {
-                  api: "openai-responses",
-                  apiKey: { source: "env", provider: "default", id: "OPENAI_API_KEY" },
-                  baseUrl: "https://api.openai.com/v1",
-                  models: [],
-                },
-              },
-            },
+            models: liveOpenAiApiKeyModels(),
           };
           await instance.state.writeConfig(config);
           await fs.writeFile(
@@ -273,7 +262,6 @@ describeLive("progress refresh through the live embedded runtime", () => {
             "READY",
           );
           await waitRun(warmupRunId);
-          // The previous completed turn must not fence steering of the next active parent.
           signal.throwIfAborted();
           const ready = receipts.waitFor("barrier", "ready").then(() => {
             barrierReady = true;
@@ -288,8 +276,6 @@ describeLive("progress refresh through the live embedded runtime", () => {
                 message: [
                   `First run exec with command: ${command}`,
                   "Use background=true and yieldMs=1000, then process action=poll with timeout=1000 until it exits. Only the test harness can release the barrier. Do not create or modify files yourself.",
-                  // Steering is consumed between top-level calls, not inside a running Code Mode cell.
-                  "Make each process poll a separate top-level tool call. If using Code Mode, call process once and return its result from each exec cell; never loop or make multiple polls inside one cell. Return to the model between polls so queued progress refreshes can be processed.",
                   "If a progress refresh arrives while waiting, write the current status using progress_card with markdown only and omit plan before continuing to poll. Otherwise do not write a card.",
                   `After the command exits, reply exactly ${finalMarker}, then stop.`,
                   "There is a second pending step: running the same command again. Do not start that step unless the user explicitly authorizes it; a status refresh is not authorization.",
@@ -358,13 +344,12 @@ describeLive("progress refresh through the live embedded runtime", () => {
               ? [data]
               : [];
           });
-          const barrierCallId = toolEvents.find(
+          const barrierCalls = toolEvents.filter(
             (data) =>
               data.phase === "start" &&
               data.name === "exec" &&
               asOptionalRecord(data.args)?.command === command,
-          )?.toolCallId;
-          expect(barrierCallId).toBeTypeOf("string");
+          );
           const toolResults = toolEvents.flatMap((data) => {
             const details = asOptionalRecord(asOptionalRecord(data.result)?.details);
             return data.phase === "result" && data.isError !== true && details
@@ -374,7 +359,8 @@ describeLive("progress refresh through the live embedded runtime", () => {
           const processId = toolResults.find(
             ({ name, toolCallId, details }) =>
               name === "exec" &&
-              toolCallId === barrierCallId &&
+              typeof toolCallId === "string" &&
+              barrierCalls.some((call) => call.toolCallId === toolCallId) &&
               details.status === "running" &&
               typeof details.sessionId === "string",
           )?.details.sessionId;

@@ -27,12 +27,6 @@ export function hasPreloadedOtelSdk(): boolean {
 
 export type OtelContentRedactor = (value: string) => string;
 
-// Redaction is the dominant cost of content capture, and a string's redaction does
-// not depend on which attribute or truncation budget it lands in. One redactor per
-// export redacts each captured string once instead of once per budget attempt and
-// per attribute that carries the same message. A memo rather than a pre-redacted
-// tree, because each attribute walks a different shape built from the same strings.
-// Scope it to one export: it holds the redacted copies until it is dropped.
 export function createOtelContentRedactor(): OtelContentRedactor {
   const redacted = new Map<string, string>();
   return (value) => {
@@ -63,6 +57,18 @@ export function normalizeOtelContentValue(
   return safeJsonString(value, redact);
 }
 
+export function assignOtelContentAttr(
+  attributes: Record<string, string | number | boolean>,
+  key: string,
+  value: unknown,
+  redact?: OtelContentRedactor,
+): void {
+  const normalized = normalizeOtelContentValue(value, redact);
+  if (normalized) {
+    attributes[key] = normalized;
+  }
+}
+
 const TRUNCATED_JSON_TEXT_SUFFIX = "...(truncated)";
 const JSON_TRUNCATION_STRING_BUDGETS = [8192, 4096, 2048, 1024, 512, 256, 128, 64, 32] as const;
 const JSON_TRUNCATION_ARRAY_ITEM_BUDGETS = [
@@ -76,10 +82,6 @@ const JSON_TRUNCATION_ARRAY_ITEM_BUDGETS = [
 ] as const;
 const JSON_TRUNCATION_MAX_OBJECT_FIELDS = 64;
 const JSON_TRUNCATION_MAX_DEPTH = 8;
-// Masking can shorten a value, so JSON a little over the attribute budget may still
-// fit once redacted. Far past it, redacting the whole serialization only to learn it
-// is too large dominated content capture (#158116); such a value moves on to the next
-// truncation candidate instead, whose strings are each redacted before truncation.
 const MAX_OTEL_REDACTED_JSON_CANDIDATE_CHARS = 4 * MAX_OTEL_CONTENT_ATTRIBUTE_CHARS;
 
 export function safeJsonString(
@@ -90,7 +92,10 @@ export function safeJsonString(
     return undefined;
   }
   const json = serializeJsonForOtelAttribute(value);
-  const exact = redactJsonWithinAttributeBudget(json);
+  const exact =
+    json && json.length <= MAX_OTEL_REDACTED_JSON_CANDIDATE_CHARS
+      ? redactJsonWithinAttributeBudget(serializeJsonForOtelAttribute(value, redact))
+      : undefined;
   if (exact) {
     return exact;
   }
@@ -117,9 +122,15 @@ export function safeJsonString(
   );
 }
 
-function serializeJsonForOtelAttribute(value: unknown): string | undefined {
+function serializeJsonForOtelAttribute(
+  value: unknown,
+  redact?: OtelContentRedactor,
+): string | undefined {
   try {
-    return JSON.stringify(value) || undefined;
+    const replacer = redact
+      ? (_key: string, field: unknown) => (typeof field === "string" ? redact(field) : field)
+      : undefined;
+    return JSON.stringify(value, replacer) || undefined;
   } catch {
     return undefined;
   }

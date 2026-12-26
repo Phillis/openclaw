@@ -82,7 +82,6 @@ function remainingDeadlineMs(deadline: number) {
 }
 
 function deadlineSignal(deadline: number) {
-  // Keep headers and response-body reads inside the same phase-wide client deadline.
   return AbortSignal.timeout(remainingDeadlineMs(deadline));
 }
 
@@ -234,7 +233,7 @@ function assertReadyLease(
   );
 }
 
-export function assertReadySuspensionResponse(
+function assertReadySuspensionResponse(
   response: GatewayAdminResponse,
   now = Date.now(),
 ): GatewayPayload & { expiresAtMs: number; suspensionId: string } {
@@ -285,7 +284,7 @@ export async function prepareReadySuspension(
   }
 }
 
-export function assertGatewaySuspendingError(response: GatewayFrame) {
+function assertGatewaySuspendingError(response: GatewayFrame) {
   assert.equal(response?.ok, false, "normal RPC must fail during suspension");
   assert.equal(response.error?.code, "UNAVAILABLE", "normal RPC must be unavailable");
   assert.equal(response.error?.retryable, true, "suspension error must be retryable");
@@ -301,10 +300,7 @@ export function assertGatewaySuspendingError(response: GatewayFrame) {
   );
 }
 
-export function assertSuspendedProbes(
-  health: GatewayProbeResponse,
-  readiness: GatewayProbeResponse,
-) {
+function assertSuspendedProbes(health: GatewayProbeResponse, readiness: GatewayProbeResponse) {
   assert.equal(health.status, 200, "/healthz must remain live during suspension");
   assert.equal(health.body?.status, "live", "/healthz must report live");
   assert.equal(health.body?.ok, true, "/healthz must report live");
@@ -399,7 +395,7 @@ async function verifyPreparedSuspensionSocket(
       "repeat first resume",
     );
     assert.equal(repeatedResume?.resumed, false, "repeat resume must be idempotent");
-    const recoveredHealth = await request("health");
+    const recoveredHealth = await request("health", { probe: true });
     assert(hasGatewayHealthSummaryPayload(recoveredHealth), "health must return its full summary");
   } finally {
     ws.close();
@@ -613,7 +609,7 @@ export async function runGatewayNetworkClient(
       } catch (error) {
         capabilityError = error instanceof Error ? error : new Error(String(error));
       }
-      ws.send(JSON.stringify({ type: "req", id: "h1", method: "health" }));
+      ws.send(JSON.stringify({ type: "req", id: "h1", method: "health", params: { probe: true } }));
       const healthRes = await onceFrameImpl(
         ws,
         (frame) => frame?.type === "res" && frame?.id === "h1",

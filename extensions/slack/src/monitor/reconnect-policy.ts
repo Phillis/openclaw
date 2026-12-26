@@ -4,12 +4,9 @@ import { formatSlackError } from "../errors.js";
 const SLACK_AUTH_ERROR_RE =
   /account_inactive|invalid_auth|token_revoked|token_expired|not_authed|org_login_required|team_access_not_granted|user_removed_from_team|team_disabled|missing_scope|cannot_find_service|invalid_token/i;
 
-// Slack can emit an isolated invalid_auth while the credentials still pass
-// auth.test, so only the remainder proves a dead credential or account.
 const SLACK_DEFINITIVE_AUTH_ERROR_RE =
   /account_inactive|token_revoked|token_expired|not_authed|org_login_required|team_access_not_granted|user_removed_from_team|team_disabled|missing_scope|cannot_find_service|invalid_token/i;
 
-/** Consecutive isolated invalid_auth failures before the channel turns terminal. */
 const SLACK_ISOLATED_INVALID_AUTH_TERMINAL_LIMIT = 3;
 
 export const SLACK_SOCKET_RECONNECT_POLICY = {
@@ -29,32 +26,6 @@ type EmitterLike = {
 const SLACK_SOCKET_SHARED_CONNECTION_DOCS_URL =
   "https://docs.slack.dev/apis/events-api/using-socket-mode#using-multiple-connections";
 const SLACK_SOCKET_HELLO_MARKER = Buffer.from('"hello"');
-
-function getSocketEmitter(app: unknown): EmitterLike | null {
-  const receiver = (app as { receiver?: unknown }).receiver;
-  const client =
-    receiver && typeof receiver === "object"
-      ? (receiver as { client?: unknown }).client
-      : undefined;
-  if (!client || typeof client !== "object") {
-    return null;
-  }
-  const on = (client as { on?: unknown }).on;
-  const off = (client as { off?: unknown }).off;
-  if (typeof on !== "function" || typeof off !== "function") {
-    return null;
-  }
-  return {
-    on: (event, listener) =>
-      (
-        on as (this: unknown, event: string, listener: (...args: unknown[]) => void) => unknown
-      ).call(client, event, listener),
-    off: (event, listener) =>
-      (
-        off as (this: unknown, event: string, listener: (...args: unknown[]) => void) => unknown
-      ).call(client, event, listener),
-  };
-}
 
 function isBufferArray(value: unknown): value is Buffer[] {
   return Array.isArray(value) && value.every((entry) => Buffer.isBuffer(entry));
@@ -94,13 +65,10 @@ export function formatSlackSocketModeSharedConnectionWarning(activeConnections: 
 }
 
 export function registerSlackSocketModeConnectionDiagnostics(params: {
-  app: unknown;
+  client: EmitterLike;
   onSharedConnection: (activeConnections: number) => void;
 }): () => void {
-  const emitter = getSocketEmitter(params.app);
-  if (!emitter) {
-    return () => {};
-  }
+  const emitter = params.client;
   let hasWarned = false;
   const listener = (message: unknown, isBinary?: unknown) => {
     if (isBinary === true || hasWarned) {
@@ -120,21 +88,13 @@ export function registerSlackSocketModeConnectionDiagnostics(params: {
 }
 
 export function waitForSlackSocketDisconnect(
-  app: unknown,
+  emitter: EmitterLike,
   abortSignal?: AbortSignal,
 ): Promise<{
   event: SlackSocketDisconnectEvent;
   error?: unknown;
 }> {
   return new Promise((resolve) => {
-    const emitter = getSocketEmitter(app);
-    if (!emitter) {
-      abortSignal?.addEventListener("abort", () => resolve({ event: "disconnect" }), {
-        once: true,
-      });
-      return;
-    }
-
     const disconnectListener = () => resolveOnce({ event: "disconnect" });
     const startFailListener = (error?: unknown) =>
       resolveOnce({ event: "unable_to_socket_mode_start", error });
@@ -157,15 +117,10 @@ export function waitForSlackSocketDisconnect(
   });
 }
 
-/**
- * Detect permanent Slack account and credential failures.
- * Transient request and HTTP failures stay in OpenClaw's reconnect loop.
- */
 export function isNonRecoverableSlackAuthError(error: unknown): boolean {
   return SLACK_AUTH_ERROR_RE.test(formatSlackError(error, ""));
 }
 
-/** Terminal, retryable-isolated, or undefined (not auth-shaped) for this failure. */
 export function nextSlackAuthFailureState(
   error: unknown,
   consecutiveInvalidAuth: number,
@@ -182,7 +137,6 @@ export function nextSlackAuthFailureState(
   };
 }
 
-/** Isolated invalid_auth: auth-shaped, but not a definitive credential verdict. */
 function isIsolatedInvalidAuthSlackError(error: unknown): boolean {
   const text = formatSlackError(error, "");
   return /invalid_auth/i.test(text) && !SLACK_DEFINITIVE_AUTH_ERROR_RE.test(text);

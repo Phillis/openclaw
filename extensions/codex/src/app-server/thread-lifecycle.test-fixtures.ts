@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import fs from "node:fs/promises";
 import path from "node:path";
 import type { EmbeddedRunAttemptParamsV2 as EmbeddedRunAttemptParams } from "openclaw/plugin-sdk/agent-harness-runtime";
@@ -17,25 +18,22 @@ import {
   type RpcRequest,
   type RpcResponse,
   type CodexServerNotification,
+  type CodexConfigReadResponse,
+  type JsonObject,
 } from "./protocol.js";
 import {
   registerCodexTestSessionIdentity,
   testCodexAppServerBindingStore,
 } from "./session-binding.test-helpers.js";
-import type { CodexAppServerClientOptions } from "./shared-client-options.js";
 import {
   getLeasedSharedCodexAppServerClient,
   releaseLeasedSharedCodexAppServerClient,
+  type CodexAppServerClientOptions,
 } from "./shared-client.js";
 import { createClientHarness, createCodexTestModel } from "./test-support.js";
 import { startOrResumeThread as startOrResumeThreadImpl } from "./thread-lifecycle-run.js";
 
-type NativeFixtureThread = {
-  response: Record<string, unknown>;
-  thread: Record<string, unknown>;
-  loaded: boolean;
-  subscribed: boolean;
-};
+export { createCodexRuntimePlanFixture } from "./test-support.js";
 
 export function createLifecycleRequest(
   respond: (method: string, requestParams?: unknown) => Promise<unknown>,
@@ -51,21 +49,69 @@ export function createLifecycleRequest(
   });
 }
 
-export function createFixedThreadRequest(threadId: string, methods: string[]) {
-  return createLifecycleRequest(async (method) => {
-    if (methods.includes(method)) {
-      return nativeThreadStartResult(threadId);
-    }
-    throw new Error(`unexpected method: ${method}`);
-  });
+export const DEFAULT_CODEX_RUNTIME_THREAD_CONFIG = {
+  "features.reasoning_effort_override": true,
+  project_doc_max_bytes: 131_072,
+  "features.tool_suggest": false,
+  "features.recommended_plugins": false,
+  "features.goals": false,
+  "tools.update_plan.enabled": false,
+  "features.code_mode": true,
+  "features.code_mode_only": false,
+  "features.shell_tool": true,
+  "features.apply_patch_streaming_events": true,
+  suppress_unstable_features_warning: true,
+  "features.standalone_web_search": false,
+  web_search: "cached",
+} as const;
+
+export function nativeQuestionConfigFixture(enabled: boolean | undefined): CodexConfigReadResponse {
+  const metadata = {
+    name: { type: "user" as const, file: "/synthetic/codex/config.toml", profile: null },
+    version: "question-config",
+  };
+  const config: JsonObject =
+    enabled === undefined ? {} : { tools: { experimental_request_user_input: { enabled } } };
+  return {
+    config: { tools: { web_search: null } },
+    origins:
+      enabled === undefined ? {} : { "tools.experimental_request_user_input.enabled": metadata },
+    layers: [
+      { ...metadata, config },
+      {
+        name: { type: "project", dotCodexFolder: "/synthetic/untrusted/.codex" },
+        version: "disabled-question-config",
+        config: { tools: { experimental_request_user_input: { enabled: true } } },
+        disabledReason: "Project is not trusted",
+      },
+    ],
+  };
 }
 
-/** A synthetic native server, not a client mock: requests still cross the real wire and guards. */
+type NativeFixtureThreadResponse = JsonObject & { thread: JsonObject & { id: string } };
+
+type NativeFixtureThread = {
+  response: Record<string, unknown>;
+  thread: Record<string, unknown>;
+  loaded: boolean;
+  subscribed: boolean;
+};
+
+export function readEmptyNativeConfig(method: string) {
+  if (method === "config/read") {
+    return { config: {}, origins: {}, layers: [] };
+  }
+  if (method === "configRequirements/read") {
+    return { requirements: null };
+  }
+  throw new Error(`unexpected method: ${method}`);
+}
+
 export function createCodexLifecycleHarness(options: {
   respond: (method: string, params?: unknown) => unknown;
-  persistedThreads?: Array<string | ReturnType<typeof nativeThreadStartResult>>;
+  codexHome?: string;
+  persistedThreads?: Array<string | NativeFixtureThreadResponse>;
   unsubscribe?: (threadId: string) => unknown;
-  unloadImmediatelyOnUnsubscribe?: boolean;
 }) {
   const threads = new Map<string, NativeFixtureThread>();
   const writtenRequests = createCodexRequestRecorder();
@@ -97,7 +143,10 @@ export function createCodexLifecycleHarness(options: {
     const threadId = typeof params.threadId === "string" ? params.threadId : "";
     const current = threads.get(threadId);
     if (request.method === "initialize") {
-      return { userAgent: "codex-cli/0.151.0" };
+      return {
+        userAgent: "codex-cli/0.151.0",
+        ...(options.codexHome ? { codexHome: options.codexHome } : {}),
+      };
     }
     if (request.method === "thread/start") {
       const response = await options.respond(request.method, request.params);
@@ -137,14 +186,12 @@ export function createCodexLifecycleHarness(options: {
         (response.status === "unsubscribed" || response.status === "notSubscribed")
       ) {
         current.subscribed = false;
-        if (options.unloadImmediatelyOnUnsubscribe !== false) {
-          current.loaded = false;
-          harness.send({
-            method: "thread/status/changed",
-            params: { threadId, status: { type: "notLoaded" } },
-          });
-          harness.send({ method: "thread/closed", params: { threadId } });
-        }
+        current.loaded = false;
+        harness.send({
+          method: "thread/status/changed",
+          params: { threadId, status: { type: "notLoaded" } },
+        });
+        harness.send({ method: "thread/closed", params: { threadId } });
       }
       return response;
     }
@@ -152,7 +199,6 @@ export function createCodexLifecycleHarness(options: {
       if (!current) {
         throw new Error(`Unseeded synthetic native resume: ${threadId}`);
       }
-      // External native servers may retain unsubscribed idle threads until resume.
       if (
         current.loaded &&
         !current.subscribed &&
@@ -252,7 +298,6 @@ export function createCodexLifecycleHarness(options: {
   });
 }
 
-/** Turn notifications and server requests use the same real client as lifecycle handoffs. */
 export function createCodexLifecycleTurnHarness(
   params: Parameters<typeof createCodexLifecycleHarness>[0] & {
     agentDir: string;
@@ -269,8 +314,6 @@ export function createCodexLifecycleTurnHarness(
     return nativeRequest(method, requestParams, options);
   });
   vi.spyOn(CodexAppServerClient, "start").mockResolvedValue(client);
-  // Authentication is outside this lifecycle fixture; the caller still observes
-  // its requested selection before acquiring this credential-free physical owner.
   const acquire = async (options?: CodexAppServerClientOptions) =>
     await getLeasedSharedCodexAppServerClient({
       ...options,
@@ -421,7 +464,6 @@ export function twoStartsThenResumeMethods(preflightMethods: readonly string[]):
     ...preflightMethods,
     "thread/read",
     "thread/resume",
-    "thread/inject_items",
   ];
 }
 
@@ -432,7 +474,6 @@ export type CodexAttemptThreadInput = Omit<
 
 const clientsWithEmptySkillCatalog = new WeakSet<CodexAppServerClient>();
 
-/** Keeps lifecycle-only tests independent from native skill catalog contents. */
 function stubEmptyCodexSkillCatalog(client: CodexAppServerClient): void {
   if (clientsWithEmptySkillCatalog.has(client)) {
     return;
@@ -449,10 +490,13 @@ function stubEmptyCodexSkillCatalog(client: CodexAppServerClient): void {
   if (typeof client.addNotificationHandler !== "function") {
     client.addNotificationHandler = () => () => undefined;
   }
+  if (typeof client.getInstanceId !== "function") {
+    const instanceId = randomUUID();
+    client.getInstanceId = () => instanceId;
+  }
   clientsWithEmptySkillCatalog.add(client);
 }
 
-/** Full-attempt fixtures register their transcript identity; cold session preparation has no transcript. */
 function startOrResumeAttemptThread(params: CodexAttemptThreadInput) {
   registerCodexTestSessionIdentity(
     params.params.sessionFile,
@@ -515,17 +559,6 @@ export async function writeNativeCatalogFixture(
   );
 }
 
-export function disabledMcpServerStatus(name: string) {
-  return {
-    name,
-    serverInfo: null,
-    tools: {},
-    resources: [],
-    resourceTemplates: [],
-    authStatus: "unsupported",
-  };
-}
-
 export function createAppServerOptions(): CodexAppServerRuntimeOptions {
   return {
     start: {
@@ -535,7 +568,6 @@ export function createAppServerOptions(): CodexAppServerRuntimeOptions {
       headers: {},
     },
     codeModeOnly: false,
-    loopDetectionPreToolUseRelay: true,
     requestTimeoutMs: 60_000,
     approvalPolicy: "never",
     approvalsReviewer: "user",
@@ -596,27 +628,6 @@ export function setCodexTestModelSupportsTools(
     ...params.model,
     compat: { ...params.model.compat, supportsTools },
   } as EmbeddedRunAttemptParams["model"] & { compat: { supportsTools: boolean } };
-}
-
-export function createCodexRuntimePlanFixture(): NonNullable<
-  EmbeddedRunAttemptParams["runtimePlan"]
-> {
-  return {
-    auth: {},
-    observability: {
-      resolvedRef: "codex/gpt-5.4-codex",
-      provider: "codex",
-      modelId: "gpt-5.4-codex",
-      harnessId: "codex",
-    },
-    prompt: {
-      resolveSystemPromptContribution: () => undefined,
-    },
-    tools: {
-      normalize: (tools: unknown[]) => tools,
-      logDiagnostics: () => undefined,
-    },
-  } as unknown as NonNullable<EmbeddedRunAttemptParams["runtimePlan"]>;
 }
 
 export function createThreadRequestAttemptParams(params: {

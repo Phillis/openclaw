@@ -1,10 +1,9 @@
-/** Stale input provenance cannot authorize a resend in the current session. */
-export class GatewayOperatorRecoveryOwnershipError extends Error {
+export class GatewayDispatchUnavailableError extends Error {
   constructor(
-    message = "Restart recovery operator source no longer owns this input.",
-    options?: ErrorOptions,
+    method: string,
+    readonly retryable: boolean,
   ) {
-    super(message, options);
-    this.name = "GatewayOperatorRecoveryOwnershipError";
+    super(`Gateway instance dispatch unavailable for ${method}`);
+    this.name = "GatewayDispatchUnavailableError";
   }
 }

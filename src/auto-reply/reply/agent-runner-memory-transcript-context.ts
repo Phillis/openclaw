@@ -1,5 +1,5 @@
 import { normalizeOptionalString } from "@openclaw/normalization-core/string-coerce";
-import { estimateMessagesTokens } from "../../agents/compaction.js";
+import { estimateMessagesTokens } from "../../agents/compaction-planning.js";
 import { resolveEmbeddedSessionContextLimits } from "../../agents/embedded-agent-runner/run/session-context-limits.js";
 import { createToolResultPromptProjectionState } from "../../agents/embedded-agent-runner/session-prompt-state.js";
 import type { AgentMessage } from "../../agents/runtime/index.js";
@@ -28,10 +28,10 @@ type TranscriptScope = {
 };
 
 export async function readPreflightTranscriptContextMessages(
-  scope: TranscriptScope & { contextWindowTokens: number },
+  scope: TranscriptScope,
   signal?: AbortSignal,
 ): Promise<AgentMessage[]> {
-  const limits = resolveEmbeddedSessionContextLimits(scope.contextWindowTokens);
+  const limits = resolveEmbeddedSessionContextLimits({});
   const readLegacyProjection = async () => {
     signal?.throwIfAborted();
     const messages = (await readSessionMessagesAsync(scope, {
@@ -56,7 +56,6 @@ export async function readPreflightTranscriptContextMessages(
     if (messages.length > 0 || context.getEntries().length > 0) {
       return messages;
     }
-    // Headerless legacy projections have no canonical model-context entries.
     return await readLegacyProjection();
   } catch (error) {
     if (
@@ -110,38 +109,24 @@ export async function readSessionLogSnapshot(params: {
 }
 
 export type TranscriptTokenEstimate = {
-  promptTokens: number;
-  promptTokenSource:
-    | "provider_usage"
-    | "provider_usage_plus_prompt_projection"
-    | "prompt_projection";
-  outputTokens?: number;
-  promptIncludesOutput?: boolean;
-  transcriptByteSize?: number;
+  contextTokens: number;
 };
 
 function hasUsableProviderPromptUsage(
   usage: SessionTranscriptUsageSnapshot | undefined,
 ): usage is SessionTranscriptUsageSnapshot & { promptTokens: number } {
-  return (
-    typeof usage?.promptTokens === "number" &&
-    Number.isFinite(usage.promptTokens) &&
-    usage.promptTokens > 0
-  );
+  return usage?.promptTokens !== undefined && usage.promptTokens > 0;
 }
 
-// Fresh totals include the provider usage anchor and any later projected messages.
 async function estimateProviderPromptTokens(
   messages: AgentMessage[],
   contextWindowTokens: number,
   priorPromptTokens = 0,
-): Promise<number | undefined> {
+): Promise<number> {
   if (messages.length === 0) {
     return Math.ceil(priorPromptTokens);
   }
   const { truncateOversizedToolResultsInMessages } = await toolResultTruncationRuntimeLoader.load();
-  // Match first-dispatch trailing-result protection without freezing replacements
-  // owned by the embedded session.
   const projected = truncateOversizedToolResultsInMessages(
     messages,
     contextWindowTokens,
@@ -150,12 +135,10 @@ async function estimateProviderPromptTokens(
     createToolResultPromptProjectionState(),
   ).messages;
   const tokens = estimateMessagesTokens(projected);
-  return Number.isFinite(tokens) && tokens >= 0
-    ? Math.ceil(priorPromptTokens) + Math.ceil(tokens)
-    : undefined;
+  return Math.ceil(priorPromptTokens) + Math.ceil(tokens);
 }
 
-export async function estimatePromptTokensFromSessionTranscript(
+export async function estimateContextTokensFromSessionTranscript(
   {
     abortSignal,
     ...params
@@ -177,37 +160,22 @@ export async function estimatePromptTokensFromSessionTranscript(
         sessionId,
         sessionKey: params.sessionKey,
         storePath: params.storePath,
-        includeByteSize: true,
+        includeByteSize: false,
         includeUsage: true,
         abortSignal,
       }));
     const usage = snapshot.usage;
-    const normalizedOutputTokens =
-      usage?.outputTokens === undefined ? undefined : Math.ceil(usage.outputTokens);
     const providerUsage = hasUsableProviderPromptUsage(usage) ? usage : undefined;
     const messages = providerUsage
       ? providerUsage.trailingMessages
       : await readPreflightTranscriptContextMessages({ ...params, sessionId }, abortSignal);
-    const promptTokens = await estimateProviderPromptTokens(
+    const contextTokens = await estimateProviderPromptTokens(
       messages,
       params.contextWindowTokens,
-      providerUsage?.promptTokens,
+      providerUsage ? providerUsage.promptTokens + (providerUsage.outputTokens ?? 0) : 0,
     );
-    if (promptTokens === undefined) {
-      return undefined;
-    }
     return {
-      promptTokens,
-      promptTokenSource: providerUsage
-        ? messages.length > 0
-          ? "provider_usage_plus_prompt_projection"
-          : "provider_usage"
-        : "prompt_projection",
-      // Full-message estimation already includes assistant content. Preserve
-      // output only for projection against a separate persisted prompt fact.
-      ...(!providerUsage ? { promptIncludesOutput: true } : {}),
-      outputTokens: normalizedOutputTokens,
-      transcriptByteSize: snapshot.byteSize,
+      contextTokens,
     };
   } catch (error) {
     abortSignal?.throwIfAborted();

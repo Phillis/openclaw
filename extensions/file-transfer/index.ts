@@ -33,10 +33,6 @@ function createLazyTool(
   };
 }
 
-// The first turn invokes workspace.memory and workspace.skills together. When plugins load
-// from TypeScript source, two concurrent on-demand imports of this module can race: the
-// second caller can receive it before its own imports are bound. Built dist output uses
-// static chunk imports and is unaffected. Share one import; a failed import retries later.
 const loadWorkspaceCommandModule = createSharedImport(
   () => import("./src/node-host/workspace-memory.js"),
 );
@@ -62,8 +58,7 @@ const fileTransferNodeHostCommands: OpenClawPluginNodeHostCommand[] = [
     handle: async (paramsJSON, io) => {
       const { handleFileFetch } = await import("./src/node-host/file-fetch.js");
       const params = readNodeCommandParams(paramsJSON) as Parameters<typeof handleFileFetch>[0];
-      const result = await handleFileFetch(params, io);
-      return JSON.stringify(result);
+      return JSON.stringify(await handleFileFetch(params, io));
     },
   },
   {
@@ -74,8 +69,7 @@ const fileTransferNodeHostCommands: OpenClawPluginNodeHostCommand[] = [
     handle: async (paramsJSON) => {
       const { handleDirList } = await import("./src/node-host/dir-list.js");
       const params = readNodeCommandParams(paramsJSON) as Parameters<typeof handleDirList>[0];
-      const result = await handleDirList(params);
-      return JSON.stringify(result);
+      return JSON.stringify(await handleDirList(params));
     },
   },
   {
@@ -86,8 +80,7 @@ const fileTransferNodeHostCommands: OpenClawPluginNodeHostCommand[] = [
     handle: async (paramsJSON) => {
       const { handleDirFetch } = await import("./src/node-host/dir-fetch.js");
       const params = readNodeCommandParams(paramsJSON) as Parameters<typeof handleDirFetch>[0];
-      const result = await handleDirFetch(params);
-      return JSON.stringify(result);
+      return JSON.stringify(await handleDirFetch(params));
     },
   },
   {
@@ -110,8 +103,7 @@ const fileTransferNodeHostCommands: OpenClawPluginNodeHostCommand[] = [
     handle: async (paramsJSON) => {
       const { handleFileWrite } = await import("./src/node-host/file-write.js");
       const params = readNodeCommandParams(paramsJSON) as Parameters<typeof handleFileWrite>[0];
-      const result = await handleFileWrite(params);
-      return JSON.stringify(result);
+      return JSON.stringify(await handleFileWrite(params));
     },
   },
 ];
@@ -130,17 +122,17 @@ export default definePluginEntry({
         dangerous: true,
         duplex: true,
         handle: async (...args) => {
-          const { createWorkspaceCommand } = await loadWorkspaceCommandModule();
-          return await createWorkspaceCommand(api, kind).handle(...args);
+          const { handleWorkspaceCommand } = await loadWorkspaceCommandModule();
+          return await handleWorkspaceCommand(api, kind, ...args);
         },
       });
       api.registerNodeInvokePolicy({
         commands: [`workspace.${kind}`],
         dangerous: true,
         async handle(ctx) {
-          const { createWorkspaceWorkerPolicy } =
+          const { handleWorkspaceWorkerPolicy } =
             await import("./src/shared/workspace-memory-policy.js");
-          return await createWorkspaceWorkerPolicy(kind).handle(ctx);
+          return await handleWorkspaceWorkerPolicy(kind, ctx);
         },
       });
     }

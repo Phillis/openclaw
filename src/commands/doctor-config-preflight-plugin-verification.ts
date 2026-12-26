@@ -19,6 +19,7 @@ import type { PluginMigrationInspection } from "./doctor/shared/plugin-migration
 import { shouldDeferConfiguredPluginInstallRepair } from "./doctor/shared/update-phase.js";
 
 type StartupPluginConvergenceResult = {
+  changed?: boolean;
   warnings?: string[];
   quarantinedPlugins: DegradedPlugin[];
   deferredPlugins?: DeferredPluginMigration[];
@@ -78,7 +79,6 @@ export async function runDoctorPluginConvergence(params: {
     await import("./doctor/shared/plugin-migration-availability.js");
   const isUpdateRehearsal = Boolean(resolveUpdateRehearsalRoot(params.env));
   if (isUpdateRehearsal) {
-    // Shipped drivers run this preflight inside their fixed canary deadline.
     note(
       "Plugin refresh deferred to live update finalization; the canary verifies copied plugin payloads without downloading replacements.",
       `Doctor ${PLUGIN_AVAILABILITY_POLICY.severity}s`,
@@ -108,7 +108,6 @@ export async function runDoctorPluginConvergence(params: {
     const { pending, ...migrationInspection } = await inspectPluginMigrationAvailability({
       ...params,
       installRecords: plan.installRecords,
-      // Already-installed migration owners remain available during unattended diagnostics.
       deferInstallation: deferredToUpdate,
     });
     return {
@@ -186,6 +185,7 @@ export async function runDoctorPluginConvergence(params: {
     deferPlugin(plugin.pluginId, plugin.diagnostic.detail);
   }
   return {
+    changed: convergence.changes.length > 0 || convergence.configChanges.length > 0,
     ...(warnings.length > 0 ? { warnings } : {}),
     quarantinedPlugins,
     ...(migrationInspection.requiredPluginIds.length > 0 ||
@@ -217,12 +217,11 @@ export async function refreshStartupPluginQuarantine(params: {
   const { maybeRepairPluginOpenClawHostLinks } = await import("./doctor-plugin-host-links.js");
   let effectFailure: { error: unknown } | undefined;
   try {
-    // External Node/package-manager reinstalls bypass update finalization. Repair
-    // only owned host links before their stale targets can quarantine valid plugins.
     await maybeRepairPluginOpenClawHostLinks({
       env: params.env,
       installRecords: plan.installRecords,
       prompter: { shouldRepair: true },
+      gatewayStart: true,
       beforePersistentEffect: async () => {
         if (effectFailure) {
           throw effectFailure.error;

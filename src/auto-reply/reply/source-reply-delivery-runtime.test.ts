@@ -1,47 +1,69 @@
-import { describe, expect, it } from "vitest";
+import { expect, it } from "vitest";
 import { createSourceReplyDeliveryRuntime } from "./source-reply-delivery-runtime.js";
 
-describe("prepared delivery context projection", () => {
-  it.each([
-    {
-      name: "moves a later transient section without changing persistent policy",
-      prompt: "old\n\nTurn context.\n\nPolicy.",
-      context: { start: 5, text: "Turn context." },
-      expected: { start: 12, text: "Turn context." },
-    },
-    {
-      name: "keeps an earlier transient section unchanged",
-      prompt: "Turn context.\n\nold\n\nPolicy.",
-      context: { start: 0, text: "Turn context." },
-      expected: { start: 0, text: "Turn context." },
-    },
-    {
-      name: "invalidates stale producer bytes instead of repairing them",
-      prompt: "old\n\nPolicy.",
-      context: { start: 0, text: "stale" },
-      expected: undefined,
-    },
-    {
-      name: "rejects a transient span that cuts through the replacement",
-      prompt: "old\n\nPolicy.",
-      context: { start: 0, text: "ol" },
-      expected: undefined,
-    },
-  ])("$name", ({ prompt, context, expected }) => {
-    const owner = { extraSystemPrompt: prompt, extraSystemPromptTurnContext: context };
-    const offset = prompt.indexOf("old");
-    const runtime = createSourceReplyDeliveryRuntime({
-      origin: "runtime_default",
-      initialMode: "message_tool_only",
-      projections: [owner],
-      promptComponentByMode: { message_tool_only: "old", automatic: "new format" },
-      promptComponentOffset: offset,
-    });
-
-    runtime.applyPreparedMode(owner, "automatic");
-
-    expect(owner.extraSystemPrompt).toBe(prompt.replace("old", "new format"));
-    expect(owner.extraSystemPromptTurnContext).toEqual(expected);
-    expect(runtime.currentMode).toBe("automatic");
+it("keeps shared projections active until their last turn exits", () => {
+  const source = { extraSystemPrompt: "auto" };
+  const shared = { extraSystemPrompt: "auto" };
+  const finished = { extraSystemPrompt: "auto" };
+  const runtime = createSourceReplyDeliveryRuntime({
+    origin: "runtime_default",
+    initialMode: "automatic",
+    projections: [source],
+    promptComponentByMode: { automatic: "auto", message_tool_only: "tool" },
+    promptComponentOffset: 0,
   });
+
+  const first = runtime.trackTurn(shared, finished);
+  const second = runtime.trackTurn(shared, source);
+  runtime.applyPreparedMode(source, "message_tool_only");
+  expect(finished.extraSystemPrompt).toBe("tool");
+  first[Symbol.dispose]();
+  runtime.applyPreparedMode(source, "automatic");
+  expect(finished.extraSystemPrompt).toBe("tool");
+  expect(shared.extraSystemPrompt).toBe("auto");
+  second[Symbol.dispose]();
+  runtime.selectPromptComponents({}, { automatic: "next", message_tool_only: "tool" });
+  expect(source.extraSystemPrompt).toBe("next");
+  expect(shared.extraSystemPrompt).toBe("auto");
+});
+
+it("replaces only the bound delivery prompt component", () => {
+  const repeatedPrefix = "same guidance\n\nindependent context\n\n";
+  const run = { extraSystemPrompt: `${repeatedPrefix}same guidance\n\nlater context` };
+  const runtime = createSourceReplyDeliveryRuntime({
+    origin: "runtime_default",
+    initialMode: "message_tool_only",
+    projections: [run],
+    promptComponentByMode: {
+      automatic: "automatic guidance",
+      message_tool_only: "same guidance",
+    },
+    promptComponentOffset: repeatedPrefix.length,
+  });
+
+  runtime.applyPreparedMode(run, "automatic");
+  expect(run.extraSystemPrompt).toBe(`${repeatedPrefix}automatic guidance\n\nlater context`);
+
+  const absent = { extraSystemPrompt: "independent context only" };
+  createSourceReplyDeliveryRuntime({
+    origin: "runtime_default",
+    initialMode: "message_tool_only",
+    projections: [absent],
+    promptComponentByMode: {
+      automatic: "automatic guidance",
+      message_tool_only: "missing guidance",
+    },
+    promptComponentOffset: undefined,
+  }).applyPreparedMode(absent, "automatic");
+  expect(absent.extraSystemPrompt).toBe("independent context only");
+
+  const empty = { extraSystemPrompt: "independent context only" };
+  createSourceReplyDeliveryRuntime({
+    origin: "runtime_default",
+    initialMode: "message_tool_only",
+    projections: [empty],
+    promptComponentByMode: { automatic: "", message_tool_only: "" },
+    promptComponentOffset: undefined,
+  }).applyPreparedMode(empty, "automatic");
+  expect(empty.extraSystemPrompt).toBe("independent context only");
 });

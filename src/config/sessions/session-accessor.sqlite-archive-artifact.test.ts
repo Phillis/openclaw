@@ -1,12 +1,13 @@
 import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
-import type { Readable } from "node:stream";
+import { zstdDecompressSync } from "node:zlib";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { useAutoCleanupTempDirTracker } from "../../../test/helpers/temp-dir.js";
-import { materializeSessionArchiveForRead } from "./archive-compression.js";
 import {
   publishEncodedSessionTranscriptArchive,
+  resolveRegisteredSqliteTranscriptArchiveName,
+  resolveSqliteTranscriptArchivePath,
   writeTranscriptArchive,
 } from "./session-accessor.sqlite-archive-artifact.js";
 
@@ -23,31 +24,95 @@ function archiveInput() {
   };
 }
 
+describe("registered transcript archive filenames", () => {
+  const archive = {
+    archiveDirectory: "archives",
+    identityOwner: "registry",
+    reason: "reset",
+    nowMs: 1_700_000_000_000,
+  } as const;
+
+  it.each(["con", "NuL.txt", "COM1", "lpt².log", 'a"b', "a?b", "a\tb"])(
+    "hashes a Windows-incompatible ID %j",
+    (sessionId) => {
+      const name = path.basename(resolveSqliteTranscriptArchivePath({ ...archive, sessionId }));
+      const hash = createHash("sha256").update(sessionId).digest("hex");
+      expect(name.startsWith(`session-${hash}.jsonl.reset.`)).toBe(true);
+    },
+  );
+
+  it("only accepts a literal pending name for its own generation and encoding", () => {
+    const row = {
+      archiveDirectory: archive.archiveDirectory,
+      createdAt: archive.nowMs,
+      encoding: "identity",
+      generation: "first",
+      reason: archive.reason,
+      sessionId: "cron:fixture",
+    } as const;
+    const name = resolveRegisteredSqliteTranscriptArchiveName(row);
+    const literal = row.sessionId + name.slice(name.indexOf("."));
+    const recover = (pendingName: string) =>
+      resolveRegisteredSqliteTranscriptArchiveName({ ...row, pendingName });
+    expect(recover(literal)).toBe(process.platform === "win32" ? name : literal);
+    expect(recover(literal.replace(".first", ".other"))).toBe(name);
+    expect(recover(`${literal}.zst`)).toBe(name);
+    expect(recover(name)).toBe(name);
+  });
+
+  it.runIf(process.platform === "win32")("keeps a released basename after a drive change", () => {
+    const row = {
+      archiveDirectory: "E:\\archives",
+      createdAt: archive.nowMs,
+      encoding: "zstd",
+      generation: "original",
+      reason: archive.reason,
+      sessionId: "C:fixture",
+    } as const;
+    const name = resolveRegisteredSqliteTranscriptArchiveName(row);
+    const pendingName = "fixture" + name.slice(name.indexOf("."));
+    expect(resolveRegisteredSqliteTranscriptArchiveName({ ...row, pendingName })).toBe(pendingName);
+    expect(
+      resolveRegisteredSqliteTranscriptArchiveName({
+        ...row,
+        pendingName: pendingName.slice(0, -4),
+      }),
+    ).toBe(name);
+  });
+
+  it.each(["cron-fixture", "NULL", "COM10", "notes.v2"])("keeps %s readable", (sessionId) => {
+    const name = path.basename(resolveSqliteTranscriptArchivePath({ ...archive, sessionId }));
+    expect(name.startsWith(`${sessionId}.jsonl.reset.`)).toBe(true);
+  });
+
+  it.each(["nested/cron:id", "nested\\cron:id", `nested/${"x".repeat(89)}`])(
+    "rejects invalid literal paths in %s",
+    (sessionId) => {
+      expect(() => resolveSqliteTranscriptArchivePath({ ...archive, sessionId })).toThrow(
+        "Cannot archive SQLite transcript outside",
+      );
+    },
+  );
+
+  it.each(["/", "\\"])("hashes an ID above 96 bytes before interpreting %s", (separator) => {
+    const sessionId = `nested${separator}${"é".repeat(45)}`;
+    const hash = createHash("sha256").update(sessionId).digest("hex");
+    const name = path.basename(resolveSqliteTranscriptArchivePath({ ...archive, sessionId }));
+    expect(name.startsWith(`session-${hash}.jsonl.reset.`)).toBe(true);
+  });
+});
+
 describe("encoded transcript archive publication", () => {
-  it("reads and reuses highly compressed writer archives through a bounded stream", async () => {
+  it("verifies and reuses highly compressed archives against their source byte count", () => {
     const { archiveDirectory } = archiveInput();
     const content = "x".repeat(2 * 1024 * 1024);
-    const input = {
-      archiveDirectory,
-      content,
-      sessionId: "high-expansion",
-      reason: "deleted" as const,
-    };
+    const input = { archiveDirectory, content, sessionId: "high-expansion" };
     const archivePath = writeTranscriptArchive(input);
-    expect(fs.statSync(archivePath).size).toBeLessThan(1024);
-    const chunkSizes: number[] = [];
-    const createWriteStream = fs.createWriteStream;
-    vi.spyOn(fs, "createWriteStream").mockImplementation((...args) => {
-      const stream = createWriteStream(...args);
-      stream.on("pipe", (source: Readable) => {
-        source.on("data", (chunk: Buffer) => chunkSizes.push(chunk.byteLength));
-      });
-      return stream;
-    });
-    const cachePath = await materializeSessionArchiveForRead(archivePath);
-    expect(fs.readFileSync(cachePath, "utf8")).toBe(content);
-    expect(chunkSizes.reduce((sum, size) => sum + size, 0)).toBe(Buffer.byteLength(content));
-    expect(Math.max(...chunkSizes)).toBeLessThanOrEqual(64 * 1024);
+    expect(
+      zstdDecompressSync(fs.readFileSync(archivePath), {
+        maxOutputLength: Buffer.byteLength(content),
+      }).toString("utf8"),
+    ).toBe(content);
     expect(writeTranscriptArchive(input)).toBe(archivePath);
   });
 

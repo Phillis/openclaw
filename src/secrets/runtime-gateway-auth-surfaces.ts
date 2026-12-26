@@ -1,34 +1,25 @@
-/** Collects Gateway auth secret surfaces for secrets runtime preparation. */
 import type { OpenClawConfig } from "../config/types.openclaw.js";
 import { createGatewayCredentialPlan } from "../gateway/credential-planner.js";
+import { GATEWAY_AUTH_SURFACE_PATHS } from "../gateway/secret-input-paths.js";
 import type { SecretDefaults } from "./runtime-shared.js";
 import { isRecord } from "./shared.js";
 
-/** Stable evaluation order for gateway credential surfaces that may hold SecretRefs. */
-export const GATEWAY_AUTH_SURFACE_PATHS = [
-  "gateway.auth.token",
-  "gateway.auth.password",
-  "gateway.remote.token",
-  "gateway.remote.password",
-] as const;
+export { GATEWAY_AUTH_SURFACE_PATHS } from "../gateway/secret-input-paths.js";
 
 type GatewayAuthSurfacePath = (typeof GATEWAY_AUTH_SURFACE_PATHS)[number];
 
-/** Active/inactive decision for one gateway credential SecretRef surface. */
 type GatewayAuthSurfaceState = {
   active: boolean;
   reason: string;
   hasSecretRef: boolean;
 };
 
-/** Complete state map keyed by every known gateway credential surface path. */
 type GatewayAuthSurfaceStateMap = Record<GatewayAuthSurfacePath, GatewayAuthSurfaceState>;
 
 function unconfiguredGatewayAuthSurface(): GatewayAuthSurfaceState {
   return { active: false, reason: "gateway configuration is not set.", hasSecretRef: false };
 }
 
-/** Evaluates which gateway credential SecretRefs can affect the effective auth plan. */
 export function evaluateGatewayAuthSurfaceStates(params: {
   config: OpenClawConfig;
   env: NodeJS.ProcessEnv;
@@ -97,7 +88,6 @@ export function evaluateGatewayAuthSurfaceStates(params: {
     .filter(Boolean)
     .join("; ");
 
-  // Remote credentials can also be local fallbacks; preserve each winning-source diagnostic.
   const remoteReason = (kind: "token" | "password") => {
     if (!remote) {
       return "gateway.remote is not configured.";

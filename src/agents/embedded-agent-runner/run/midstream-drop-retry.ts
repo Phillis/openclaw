@@ -44,7 +44,6 @@ import {
  *    state: tools that already executed are settled transcript entries, the
  *    model continues from them; nothing re-executes.
  */
-import type { AssistantMessage } from "../../../llm/types.js";
 
 /** Bounded local retries for the mid-stream drop class (matches empty-error budget). */
 export const MAX_MIDSTREAM_DROP_RETRIES = 3;
@@ -69,7 +68,7 @@ export function isMidStreamDropError(error: unknown): boolean {
 }
 
 export function isMidStreamDropWithoutFinishReason(
-  assistant: AssistantMessage | null | undefined,
+  assistant: { stopReason?: string | null; errorMessage?: string | null } | null | undefined,
 ): boolean {
   if (!assistant || assistant.stopReason !== "error" || !assistant.errorMessage) {
     return false;

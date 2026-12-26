@@ -4,7 +4,6 @@ import { afterAll, beforeAll, expect, it, vi } from "vitest";
 import { WebSocket } from "ws";
 import { createTempDirTracker } from "../../test/helpers/temp-dir.js";
 import { acquireTestPortBlock } from "../test-utils/port-claims.js";
-import { requestQaReplayControl } from "./server.qa-lab-rpc-replay.test-support.js";
 import {
   connectOk,
   installGatewayTestHooks,
@@ -14,7 +13,6 @@ import {
   trackConnectChallengeNonce,
 } from "./test-helpers.js";
 
-// The public artifact crosses the plugin boundary without importing its compiler graph.
 type QaGatewayFixture = {
   baseUrl: string;
   pid: number | null;
@@ -53,7 +51,16 @@ let childPid: number | null;
 let token: string;
 
 async function control(action = "snapshot"): Promise<ProxySnapshot> {
-  return (await requestQaReplayControl(child.baseUrl, token, action)) as ProxySnapshot;
+  const response = await fetch(`${child.baseUrl}/__fixture`, {
+    method: "POST",
+    headers: { "x-qa-fixture-token": token, "content-type": "application/json" },
+    body: JSON.stringify({ action }),
+    signal: AbortSignal.timeout(5_000),
+  });
+  if (!response.ok) {
+    throw new Error(`proxy control failed: ${response.status}`);
+  }
+  return (await response.json()) as ProxySnapshot;
 }
 
 beforeAll(async () => {
@@ -100,7 +107,6 @@ beforeAll(async () => {
   trackConnectChallengeNonce(observer);
   await once(observer, "open");
   await connectOk(observer, { token, scopes: ["operator.admin"] });
-  // Family loading is fixture preparation, not the RPC's behavior deadline.
   await rpcReq(observer, "sessions.create", { displayName: "QA replay setup" }, 30_000);
   await rpcReq(observer, "sessions.describe", { key: "main" }, 30_000);
 }, 180_000);

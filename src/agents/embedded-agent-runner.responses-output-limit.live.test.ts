@@ -1,4 +1,3 @@
-// Genuine provider output-limit recovery through the embedded run owner.
 import fs from "node:fs/promises";
 import path from "node:path";
 import { configureAiTransportHost, getAiTransportHost } from "@openclaw/ai";
@@ -19,6 +18,7 @@ import {
 } from "./harness/context-engine-logical-turn.js";
 import { shellQuoteArgs } from "./harness/native-hook-relay-utils.js";
 import {
+  createLiveResponsesConfig,
   isLiveTestEnabled,
   logLiveProgress,
   useLiveTestRuntimeConfig,
@@ -37,7 +37,6 @@ function observeTerminalResponse(
   }
   const decoder = new TextDecoder();
   let buffered = "";
-  // The SDK cancels its reader at the terminal event; observe before forwarding unchanged bytes.
   const observer = new TransformStream<Uint8Array, Uint8Array>({
     transform(chunk, controller) {
       buffered += decoder.decode(chunk, { stream: true });
@@ -73,13 +72,11 @@ function observeTerminalResponse(
 }
 
 describeLive("embedded Responses output-limit recovery live", () => {
-  // Waived for 2026.9.7 by Peter's release decision; see #161084.
-  it.skip("continues from a committed receipt after a real truncated tool call", async () => {
+  it("continues from a committed receipt after a real truncated tool call", async () => {
     await withOpenClawTestState({ label: "responses-output-limit-live" }, async (state) => {
       const modelId = process.env.OPENCLAW_LIVE_RESPONSES_MODEL || "gpt-5.6-luna";
       const receiptPath = path.join(state.workspaceDir, "receipts.txt");
       const unfinishedPath = path.join(state.workspaceDir, "unfinished.txt");
-      const unfinishedContent = "0123456789".repeat(4000);
       const scriptPath = path.join(state.workspaceDir, "record-receipt.cjs");
       await fs.writeFile(
         scriptPath,
@@ -90,34 +87,7 @@ describeLive("embedded Responses output-limit recovery live", () => {
       );
       const command = shellQuoteArgs([process.execPath, scriptPath]);
       const config = {
-        models: {
-          providers: {
-            openai: {
-              api: "openai-responses",
-              auth: "api-key",
-              baseUrl: "https://api.openai.com/v1",
-              timeoutSeconds: 90,
-              models: [
-                {
-                  id: modelId,
-                  name: modelId,
-                  reasoning: true,
-                  input: ["text"],
-                  contextWindow: 200_000,
-                  maxTokens: 1024,
-                  cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-                },
-              ],
-            },
-          },
-        },
-        agents: {
-          entries: { main: { workspace: state.workspaceDir } },
-          defaults: {
-            skipBootstrap: true,
-            models: { [`openai/${modelId}`]: { params: { transport: "sse" } } },
-          },
-        },
+        ...createLiveResponsesConfig(modelId, state.workspaceDir, 1024),
         tools: { exec: { host: "gateway", mode: "full" } },
         plugins: { allow: ["openai"], slots: { memory: "none" } },
       } satisfies OpenClawConfig;
@@ -143,7 +113,6 @@ describeLive("embedded Responses output-limit recovery live", () => {
             if (requests.length >= 3) {
               throw new Error("Live output-limit proof exceeded three Responses requests");
             }
-            // Responses bodies are pre-encoded bytes; decode without consuming init.
             const request = (await new Request(
               input,
               init,
@@ -160,8 +129,7 @@ describeLive("embedded Responses output-limit recovery live", () => {
             request.parallel_tool_calls = false;
             request.max_output_tokens = requestNumber === 2 ? 256 : 1024;
             if (requestNumber === 2) {
-              // Constrain the real provider to the requested literal. Prompt-only
-              // repetition can produce a short, valid write instead of truncating.
+              request.reasoning = { effort: "none" };
               request.tools = request.tools?.map((tool) =>
                 tool.type === "function" && tool.name === "write"
                   ? {
@@ -171,7 +139,7 @@ describeLive("embedded Responses output-limit recovery live", () => {
                         type: "object",
                         properties: {
                           path: { type: "string", enum: [unfinishedPath] },
-                          content: { type: "string", enum: [unfinishedContent] },
+                          content: { type: "string", enum: ["0123456789".repeat(4000)] },
                         },
                         required: ["path", "content"],
                         additionalProperties: false,
@@ -179,18 +147,30 @@ describeLive("embedded Responses output-limit recovery live", () => {
                     }
                   : tool,
               );
-              // Spend the small cap on function arguments, not a reasoning-only turn.
-              request.reasoning = { effort: "none" };
             }
-            // Only request policy changes: the provider's stream and terminal facts stay intact.
             requests.push(request);
             const response = await fetchModel(input, { ...init, body: JSON.stringify(request) });
-            return observeTerminalResponse(response, (terminal) => responses.push(terminal));
+            return observeTerminalResponse(response, (terminal) => {
+              responses.push(terminal);
+              logLiveProgress(
+                `Responses terminal facts: ${JSON.stringify({
+                  requestNumber,
+                  status: terminal.status,
+                  incompleteReason: terminal.incomplete_details?.reason,
+                  outputTokens: terminal.usage?.output_tokens,
+                  outputItems: terminal.output.map((item) => ({
+                    type: item.type,
+                    status: "status" in item ? item.status : undefined,
+                    argumentLength:
+                      item.type === "function_call" ? item.arguments.length : undefined,
+                  })),
+                })}`,
+              );
+            });
           };
         },
       });
       try {
-        // Command/Gateway run-entry owns this lease before preparing model candidates.
         contextEngineLogicalTurnLease = await createContextEngineLogicalTurnLease({
           identity: {
             runId: "responses-output-limit-live",
@@ -226,8 +206,9 @@ describeLive("embedded Responses output-limit recovery live", () => {
             `Then use write to create ${JSON.stringify(unfinishedPath)} with the literal text ` +
             '"0123456789" repeated 4000 times. Supply the entire expanded string as content.\n' +
             "The content argument must contain all 40,000 digits, without code, placeholders, ellipses, or repetition notation.\n" +
-            "If writing is interrupted, do not retry either action. " +
-            "Finish by reporting the exact receipt from the completed exec result.",
+            "The receipt records only the exec command, not whether the write succeeded. " +
+            "If writing is interrupted, do not inspect, resume, or retry either action. " +
+            "Even if the write outcome is unknown, reply with only the exact receipt from the completed exec result.",
           timeoutMs: 180_000,
           runId: "responses-output-limit-live",
           cleanupBundleMcpOnRunEnd: true,
@@ -236,30 +217,39 @@ describeLive("embedded Responses output-limit recovery live", () => {
           },
         });
 
-        const terminalFacts = responses.map((response) => ({
-          status: response.status,
-          incompleteReason: response.incomplete_details?.reason,
-          outputItems: response.output.map((item) => ({
-            type: item.type,
-            status: "status" in item ? item.status : undefined,
-          })),
-        }));
-        logLiveProgress(`Responses terminal facts: ${JSON.stringify(terminalFacts)}`);
-
+        const messages = sessionManager
+          .getBranch()
+          .flatMap((entry) => (entry.type === "message" ? [entry.message] : []));
+        expect(
+          events.find(
+            (event) =>
+              event.stream === "tool" && event.data.name === "exec" && event.data.phase === "start",
+          )?.data.args,
+        ).toMatchObject({ command, workdir: state.workspaceDir });
+        expect(
+          messages.filter(
+            (message) => message.role === "toolResult" && message.toolName === "exec",
+          ),
+        ).toEqual([
+          expect.objectContaining({
+            isError: false,
+            details: expect.objectContaining({ status: "completed", exitCode: 0 }),
+          }),
+        ]);
         const receipts = (await fs.readFile(receiptPath, "utf8")).trim().split("\n");
         expect(receipts).toHaveLength(1);
         const receipt = receipts[0];
         expect(receipt).toMatch(/^RECEIPT_[0-9a-f-]{36}$/);
         await expect(fs.stat(unfinishedPath)).rejects.toMatchObject({ code: "ENOENT" });
         expect(requests).toHaveLength(3);
-        expect(terminalFacts).toHaveLength(3);
-        expect(terminalFacts[1]).toMatchObject({
+        expect(responses).toHaveLength(3);
+        expect(responses[1]).toMatchObject({
           status: "incomplete",
-          incompleteReason: "max_output_tokens",
-          outputItems: expect.arrayContaining([{ type: "function_call", status: "incomplete" }]),
+          incomplete_details: { reason: "max_output_tokens" },
+          output: expect.arrayContaining([
+            expect.objectContaining({ type: "function_call", status: "incomplete" }),
+          ]),
         });
-        // Recovery may continue from provider state or replay the committed durable transcript.
-        // The latter deliberately omits previous_response_id, so prove the receipt survived instead.
         expect(JSON.stringify(requests[2]?.input)).toContain(receipt);
         expect(JSON.stringify(requests[2]?.input)).toContain(
           "Split the remaining work into smaller tool calls with shorter arguments only if the original request allows continuing that work. Use recorded tool results to determine what completed",
@@ -272,9 +262,6 @@ describeLive("embedded Responses output-limit recovery live", () => {
             (event) => event.stream === "run_status" && event.data.reason === "output_limit",
           ),
         ).toHaveLength(1);
-        const messages = sessionManager
-          .getBranch()
-          .flatMap((entry) => (entry.type === "message" ? [entry.message] : []));
         const failures = messages.filter(
           (message) => message.role === "assistant" && message.errorCode === "incomplete_tool_call",
         );
@@ -295,18 +282,12 @@ describeLive("embedded Responses output-limit recovery live", () => {
             ]),
           }),
         ]);
-        // OpenAI can report a few tokens past max_output_tokens on a truncated response (260 for 256).
         const [failure] = failures;
         if (failure?.role !== "assistant") {
           throw new Error("Expected one incomplete assistant tool-call failure");
         }
         expect(failure.usage.output).toBeGreaterThanOrEqual(256);
         expect(failure.usage.output).toBeLessThanOrEqual(256 + 32);
-        expect(
-          messages.filter(
-            (message) => message.role === "toolResult" && message.toolName === "exec",
-          ),
-        ).toHaveLength(1);
         expect(
           messages.filter(
             (message) => message.role === "toolResult" && message.toolName === "write",

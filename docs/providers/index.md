@@ -22,13 +22,18 @@ Looking for chat channel docs (WhatsApp/Telegram/Discord/Slack/Mattermost (plugi
 }
 ```
 
+Hosted providers with an OpenAI-compatible API share one setup flow: see
+[OpenAI-compatible providers](/providers/openai-compatible).
+
 ## Provider docs
 
+- [Abliteration](/providers/abliteration)
 - [Alibaba Model Studio](/providers/alibaba)
 - [Amazon Bedrock](/providers/bedrock)
 - [Amazon Bedrock Mantle](/providers/bedrock-mantle)
 - [Anthropic (API + Claude CLI)](/providers/anthropic)
 - [Arcee AI (Trinity models)](/providers/arcee)
+- [Architect Inference](/providers/architect-inference)
 - [Azure Speech](/providers/azure-speech)
 - [Baseten (Inkling + Model APIs)](/providers/baseten)
 - [BytePlus (International)](/concepts/model-providers#byteplus-international)
@@ -47,12 +52,16 @@ Looking for chat channel docs (WhatsApp/Telegram/Discord/Slack/Mattermost (plugi
 - [GitHub Copilot](/providers/github-copilot)
 - [GMI Cloud](/providers/gmi)
 - [Google (Gemini)](/providers/google)
+- [Google AI Ultra plan](/providers/google-ai-ultra-plan)
 - [Gradium](/providers/gradium)
 - [Groq (LPU inference)](/providers/groq)
 - [Hugging Face (Inference)](/providers/huggingface)
 - [Kie AI](/providers/kie)
 - [Kilocode](/providers/kilocode)
+- [Levanto Sage (typed decisions, not chat)](/providers/levanto)
+- [Liquid AI (Decision models)](/providers/liquid-ai)
 - [LiteLLM (unified gateway)](/providers/litellm)
+- [Llama (llama.cpp's desktop app)](/providers/llama)
 - [llama.cpp (managed or existing server)](/plugins/llama-cpp)
 - [llmman (local + hybrid local/hosted models)](/providers/llmman)
 - [LM Studio (local models)](/providers/lmstudio)
@@ -65,6 +74,8 @@ Looking for chat channel docs (WhatsApp/Telegram/Discord/Slack/Mattermost (plugi
 - [NVIDIA](/providers/nvidia)
 - [Ollama (cloud + local models)](/providers/ollama)
 - [Ollama Cloud](/providers/ollama-cloud)
+- [oMLX (local Apple Silicon models)](/providers/omlx)
+- [omp pass](/providers/stencil)
 - [OpenAI (API + Codex)](/providers/openai)
 - [OpenCode](/providers/opencode)
 - [OpenCode Go](/providers/opencode-go)
@@ -75,6 +86,8 @@ Looking for chat channel docs (WhatsApp/Telegram/Discord/Slack/Mattermost (plugi
 - [Qianfan](/providers/qianfan)
 - [Qwen Cloud](/providers/qwen)
 - [Radius](/providers/radius)
+- [Requesty (unified router)](/providers/requesty)
+- [Rerank (any /rerank endpoint as a Decision model)](/providers/rerank)
 - [Runway](/providers/runway)
 - [SenseAudio](/providers/senseaudio)
 - [SGLang (local models)](/providers/sglang)

@@ -24,8 +24,6 @@ export const twitchOutbound = {
     },
   },
 
-  // The client manager chunks after the sender strips Markdown once.
-  // A core chunker would reparse literal Markdown and could erase visible text.
   textChunkLimit: TWITCH_CHAT_MESSAGE_LIMIT,
 
   sanitizeText: ({ text }) => sanitizeAssistantVisibleText(text),
@@ -74,9 +72,6 @@ export const twitchOutbound = {
       );
     }
 
-    // Explicit DM/user addresses are unsupported and must not be delivered to the
-    // account channel. A channel target that normalizes to empty (for example a bare
-    // "#") still keeps the sender's default-channel fallback.
     const target = to.trim();
     if (isTwitchDirectMessageTarget(target)) {
       throw new Error("Delivering to Twitch requires target <channel-name>");
@@ -113,12 +108,6 @@ export const twitchOutbound = {
 
   sendMedia: async (params: ChannelOutboundContext): Promise<OutboundDeliveryResult> => {
     const { text, mediaUrl } = params;
-    const signal = (params as { signal?: AbortSignal }).signal;
-
-    if (signal?.aborted) {
-      throw new Error("Outbound delivery aborted");
-    }
-
     const message = mediaUrl ? `${text || ""} ${mediaUrl}`.trim() : text;
 
     return twitchOutbound.sendText({

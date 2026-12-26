@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Shared in-container lifecycle helpers for Docker/Bash E2E lanes.
+
 OPENCLAW_E2E_INSTANCE_LIB_DIR="${BASH_SOURCE[0]}"
 if [[ "$OPENCLAW_E2E_INSTANCE_LIB_DIR" == */* ]]; then
   OPENCLAW_E2E_INSTANCE_LIB_DIR="${OPENCLAW_E2E_INSTANCE_LIB_DIR%/*}"
@@ -109,7 +109,7 @@ openclaw_e2e_maybe_timeout() {
           set -- "$resolved_command" "${@:2}"
         fi
       fi
-      # Keep stdin attached to the child instead of consuming it as watchdog source.
+
       node "$OPENCLAW_E2E_INSTANCE_LIB_DIR/docker-e2e-watchdog.mjs" e2e "$timeout_value" "$@"
       return
     fi
@@ -124,27 +124,15 @@ openclaw_e2e_maybe_timeout() {
 }
 openclaw_e2e_print_log() {
   local path="$1"
-  local max_bytes max_lines redactor_module trusted_redactor
+  local max_bytes max_lines redactor_module
   max_bytes="$(openclaw_e2e_read_nonnegative_int_env OPENCLAW_E2E_LOG_TAIL_BYTES 262144)" || return $?
   max_lines="$(openclaw_e2e_read_nonnegative_int_env OPENCLAW_E2E_LOG_TAIL_LINES 120)" || return $?
   [ -f "$path" ] || return 0
   echo "--- $path ---"
   [ -s "$path" ] || return 0
   redactor_module="${OPENCLAW_E2E_REDACTOR_MODULE:-$(openclaw_e2e_package_root)/dist/plugin-sdk/logging-core.js}"
-  trusted_redactor="$PWD/dist/plugin-sdk/logging-core.js"
-  [ -f "$redactor_module" ] || redactor_module="$trusted_redactor"
-  if [ -f "$redactor_module" ] && ! node --input-type=module -e '
-    import { pathToFileURL } from "node:url";
-    const { redactSensitiveText } = await import(pathToFileURL(process.argv[1]).href);
-    if (typeof redactSensitiveText !== "function") process.exit(1);
-  ' "$redactor_module" >/dev/null 2>&1; then
-    if [ "$redactor_module" != "$trusted_redactor" ] && [ -f "$trusted_redactor" ]; then
-      redactor_module="$trusted_redactor"
-    else
-      redactor_module=""
-    fi
-  fi
-  if [ -z "$redactor_module" ] || [ ! -f "$redactor_module" ]; then
+  [ -f "$redactor_module" ] || redactor_module="$PWD/dist/plugin-sdk/logging-core.js"
+  if [ ! -f "$redactor_module" ]; then
     echo "[failure log omitted: canonical redactor unavailable]"
     return 0
   fi
@@ -159,8 +147,8 @@ openclaw_e2e_print_log() {
   fi
 }
 openclaw_e2e_enable_failure_diagnostics() {
-  # Keep diagnostics outside command log redirections, including inherited traps.
-  # Scenarios reserve fd 4 and provide dump_debug_logs before enabling this handler.
+
+
   exec 4>&2
   set -E
   trap 'status=$?; dump_debug_logs "$status" "$BASH_COMMAND" >&4 2>&4; exit "$status"' ERR
@@ -306,14 +294,9 @@ openclaw_e2e_signal_process() {
   kill "-$signal" "$pid" >/dev/null 2>&1 || true
 }
 openclaw_e2e_process_alive() {
-  local pid="${1:-}" state=""
+  local pid="${1:-}"
   [ -n "$pid" ] || return 1
-  kill -0 "$pid" >/dev/null 2>&1 || kill -0 -- "-$pid" >/dev/null 2>&1 || return 1
-  if [ -r "/proc/$pid/stat" ]; then
-    state="$(sed -nE 's/^.*\) ([A-Z]) .*/\1/p' "/proc/$pid/stat" 2>/dev/null || true)"
-    [ "$state" != "Z" ] || return 1
-  fi
-  return 0
+  kill -0 "$pid" >/dev/null 2>&1 || kill -0 -- "-$pid" >/dev/null 2>&1
 }
 openclaw_e2e_stop_process() {
   local pid="${1:-}" _
@@ -331,7 +314,7 @@ openclaw_e2e_terminate_gateways() {
 }
 openclaw_e2e_start_mock_openai() { openclaw_e2e_start_tracked_process "$2" env "MOCK_PORT=$1" node scripts/e2e/mock-openai-server.mjs; }
 openclaw_e2e_wait_mock_openai() {
-  # Port 0 uses the supplied process/log receipt and prints its allocated port.
+
   local port="$1" attempts="${2:-80}" timeout_ms="${3:-400}" _
   local base_url="${4:-}" pid="${5:-}" log="${6:-}" ready_port="$port" line
   if [ "$port" = "0" ] && { [ -z "$pid" ] || [ -z "$log" ] || [ -n "$base_url" ]; }; then
@@ -340,8 +323,8 @@ openclaw_e2e_wait_mock_openai() {
   fi
   for _ in $(seq 1 "$attempts"); do
     if [ "$port" = "0" ]; then
-      # Only the actual listener publishes this complete line. An unrelated
-      # server's /health response cannot attest to ownership of the mock port.
+
+
       openclaw_e2e_process_alive "$pid" || break
       ready_port=""
       while IFS= read -r line; do
@@ -376,7 +359,7 @@ openclaw_e2e_wait_gateway_ready() {
   local pid="$1" log="$2" attempts="${3:-300}" ready_port="${4:-}" readiness_mode="${5:-strict}" _ saw_ready_log=false
   local ready_scan_offset=0 ready_scan_carry="" ready_scan_carry_chars=256
   local ready_log_pattern='\[gateway\] (ready|http server listening)'
-  # Published baselines logged their listener before the modern ready marker existed.
+
   if [ "$readiness_mode" = "legacy-ready-log-ok" ]; then
     ready_log_pattern='\[gateway\] (ready|listening on)'
   fi
@@ -420,11 +403,11 @@ openclaw_e2e_wait_gateway_ready() {
       [ -n "$ready_port" ] || ready_port="${OPENCLAW_E2E_GATEWAY_READY_PORT:-18789}"
     fi
     if [ "$readiness_mode" = "legacy-ready-log-ok" ]; then
-      [ "$saw_ready_log" = "true" ] && openclaw_e2e_probe_tcp 127.0.0.1 "$ready_port" 400 && openclaw_e2e_process_alive "$pid" && return 0
+      [ "$saw_ready_log" = "true" ] && openclaw_e2e_probe_tcp 127.0.0.1 "$ready_port" 400 && return 0
     elif [ -n "$ready_port" ]; then
-      # Deferred admission can settle after the one-time startup log check.
-      # The owned port's modern readiness JSON is authoritative, not any HTTP 200.
-      openclaw_e2e_probe_http "http://127.0.0.1:${ready_port}/readyz" gateway-ready 400 && openclaw_e2e_process_alive "$pid" && return 0
+
+
+      openclaw_e2e_probe_http "http://127.0.0.1:${ready_port}/readyz" gateway-ready 400 && return 0
     fi
     sleep 0.25
   done
@@ -503,10 +486,10 @@ openclaw_e2e_fixture_plugin_command() {
   done
   shift
   local help consent
-  # Preserve the successful candidate help result for evidence checks after mutation.
-  # Clear it first so a failed replacement probe cannot expose stale capabilities.
+
+
   OPENCLAW_E2E_LAST_FIXTURE_PLUGIN_CAPABILITY_CONSENT_SUPPORTED=
-  # Use the caller's bounded runner for both calls; never cache across package replacement.
+
   help="$("${runner[@]}" "$1" "$2" --help)" || {
     local probe_status=$?
     printf '%s\nPlugin fixture help probe failed with status %s: %s %s\n' "$help" "$probe_status" "$1" "$2" >&2

@@ -8,49 +8,40 @@ import {
   type ProviderModel,
   type ProviderStreamOptions,
 } from "../provider-types.js";
-import type { Model } from "../types.js";
+import type { Model, ModelRequestHeaders } from "../types.js";
 import { sanitizeSurrogates } from "../utils/sanitize-unicode.js";
-import { stripSystemPromptCacheBoundary } from "../utils/system-prompt-cache-boundary.js";
+import { prepareSystemPrompt } from "../utils/system-prompt-cache-boundary.js";
 import {
   buildGoogleInteractionsSimpleThinking,
   type GoogleApiType,
   type GoogleProviderOptions,
 } from "./google-shared.js";
+import { googleToolParameters, mapGoogleToolArguments } from "./google-tool-parameters.js";
 import {
   createGoogleVideoPlaceholder,
   GOOGLE_VIDEO_SLOT_OMISSION,
   type GoogleVideoSlots,
 } from "./google-video-slots.js";
 
-const DEFAULT_GOOGLE_API_BASE_URL = "https://generativelanguage.googleapis.com";
-
 let packageVersionMemo: string | undefined;
 
-function resolvePackageVersion(): string {
-  if (!packageVersionMemo) {
-    packageVersionMemo =
-      (typeof process !== "undefined" && process.env?.OPENCLAW_VERSION) || packageManifest.version;
-  }
-  return packageVersionMemo;
-}
-
-export function resolveGoogleApiClientHeaders(params?: {
-  api?: string;
-  baseUrl?: string;
-  model?: Model;
-}): Record<string, string> {
+export function resolveGoogleApiClientHeaders(params: {
+  baseUrl: string;
+  model: Model;
+  perUserQuota?: boolean;
+}): ModelRequestHeaders {
   const hostHeaders = getAiTransportHost().resolveProviderRequestHeaders({
     provider: "google",
-    api: params?.api ?? params?.model?.api ?? "google-generative-ai",
-    baseUrl: params?.baseUrl ?? DEFAULT_GOOGLE_API_BASE_URL,
-    model: params?.model,
+    api: "google-generative-ai",
+    baseUrl: params.baseUrl,
+    model: params.model,
   });
-  if (hostHeaders?.["x-goog-api-client"]) {
-    return hostHeaders;
-  }
+  const version = (packageVersionMemo ||=
+    (typeof process !== "undefined" && process.env?.OPENCLAW_VERSION) || packageManifest.version);
   return {
     ...hostHeaders,
-    "x-goog-api-client": `openclaw/${resolvePackageVersion()}`,
+    "x-goog-api-client": hostHeaders?.["x-goog-api-client"] ?? `openclaw/${version}`,
+    ...(params.perUserQuota ? { "User-Agent": `openclaw/${version}` } : {}),
   };
 }
 
@@ -60,6 +51,7 @@ type GoogleInteractionsStep =
       content: Array<
         | { type: "text"; text: string }
         | { type: "image"; mime_type: string; data: string }
+        | { type: "audio"; mime_type: "audio/wav" | "audio/mp3"; data: string }
         | { type: "video"; mime_type: string; data: string; processing?: Record<string, unknown> }
       >;
     }
@@ -100,14 +92,17 @@ export type GoogleInteractionsRequestBody = {
     temperature?: number;
     top_p?: number;
     top_k?: number;
+    seed?: number;
     max_output_tokens?: number;
     stop_sequences?: string[];
     thinking_level?: string;
     thinking_summaries?: "auto" | "none";
     tool_choice?: GoogleInteractionsToolChoice;
+    stream_function_call_arguments?: boolean;
   };
   store: boolean;
   stream: boolean;
+  service_tier?: "standard" | "flex" | "priority";
 };
 
 function convertMessages<T extends GoogleApiType>(
@@ -116,10 +111,7 @@ function convertMessages<T extends GoogleApiType>(
   videoSlots?: GoogleVideoSlots,
 ): GoogleInteractionsStep[] {
   const steps: GoogleInteractionsStep[] = [];
-  const transformed = transformProviderMessages(context.messages, model);
-  // Canonical transcript types omit video, as on the GenerateContent projection.
-  // SAFETY: transformProviderMessages keeps only video blocks the provider input admits.
-  const messages = transformed as ProviderContext["messages"];
+  const messages: ProviderContext["messages"] = transformProviderMessages(context.messages, model);
 
   for (const message of messages) {
     if (message.role === "user") {
@@ -132,6 +124,13 @@ function convertMessages<T extends GoogleApiType>(
         (item) => {
           if (item.type === "text") {
             return { type: "text", text: sanitizeSurrogates(item.text) || " " };
+          }
+          if (item.type === "audio") {
+            return {
+              type: "audio",
+              mime_type: item.mimeType === "audio/wav" ? "audio/wav" : "audio/mp3",
+              data: item.data,
+            };
           }
           if (item.type === "video") {
             return createGoogleVideoPlaceholder(item, videoSlots, {
@@ -157,7 +156,7 @@ function convertMessages<T extends GoogleApiType>(
         result: message.content.map((item) =>
           item.type === "image"
             ? { type: "image", mime_type: item.mimeType, data: item.data }
-            : { type: "text", text: sanitizeSurrogates(item.text) },
+            : { type: "text", text: sanitizeSurrogates(item.text) || " " },
         ),
         is_error: message.isError,
       });
@@ -220,7 +219,7 @@ function convertMessages<T extends GoogleApiType>(
         type: "function_call",
         id: block.id,
         name: block.name,
-        arguments: block.arguments,
+        arguments: mapGoogleToolArguments(context.tools, block.name, block.arguments, "encode"),
       });
     }
     flushText();
@@ -229,14 +228,12 @@ function convertMessages<T extends GoogleApiType>(
   return steps;
 }
 
-/** Interactions tool choice; a named function becomes `allowed_tools` with mode `any`. */
 export type GoogleInteractionsToolChoice =
   | "auto"
   | "none"
   | "any"
   | { allowed_tools: { mode: "any"; tools: string[] } };
 
-/** Maps the shared tool-choice vocabulary (as GenerateContent does) to Interactions. */
 export function normalizeGoogleInteractionsToolChoice(
   choice: unknown,
 ): GoogleInteractionsToolChoice | undefined {
@@ -254,6 +251,9 @@ export function normalizeGoogleInteractionsToolChoice(
 
 export type GoogleInteractionsOptions = Omit<GoogleProviderOptions, "toolChoice"> &
   ProviderStreamOptions & {
+    perUserQuota?: boolean;
+    /** Ask Google to stream tool-call arguments as `arguments_delta` events. */
+    streamFunctionCallArguments?: boolean;
     toolChoice?: GoogleInteractionsToolChoice;
   };
 
@@ -269,6 +269,9 @@ export function buildGoogleInteractionsParams<T extends GoogleApiType>(
   }
   if (options.topP !== undefined) {
     generationConfig.top_p = options.topP;
+  }
+  if (options.seed !== undefined) {
+    generationConfig.seed = options.seed;
   }
   if (options.maxTokens !== undefined) {
     generationConfig.max_output_tokens = options.maxTokens;
@@ -295,24 +298,30 @@ export function buildGoogleInteractionsParams<T extends GoogleApiType>(
     type: "function",
     name: tool.name,
     description: tool.description || "",
-    parameters: asRecord(tool.parameters),
+    parameters: googleToolParameters(tool.parameters),
   }));
+  if (options.streamFunctionCallArguments && tools?.length && options.toolChoice !== "none") {
+    generationConfig.stream_function_call_arguments = true;
+  }
+  const input = convertMessages(
+    { ...model, input: options[PROVIDER_MODEL_INPUT] ?? model.input },
+    context,
+    videoSlots,
+  );
+  const prompt = context.systemPrompt
+    ? prepareSystemPrompt(context.systemPrompt, context.preparedSystemPrompt)
+    : undefined;
+  const relocation = prompt?.relocation;
+  if (relocation) {
+    input.unshift({
+      type: "user_input",
+      content: [{ type: "text", text: relocation.relocatable }],
+    });
+  }
   return {
     model: model.id,
-    // Video admission follows the provider-normalized input (official AI Studio
-    // Flash models), not the canonical text/image model input.
-    input: convertMessages(
-      { ...model, input: options[PROVIDER_MODEL_INPUT] ?? model.input },
-      context,
-      videoSlots,
-    ),
-    ...(context.systemPrompt
-      ? {
-          system_instruction: sanitizeSurrogates(
-            stripSystemPromptCacheBoundary(context.systemPrompt),
-          ),
-        }
-      : {}),
+    input,
+    ...(prompt ? { system_instruction: relocation?.remainingPrompt ?? prompt.instructions } : {}),
     ...(tools && tools.length > 0 ? { tools } : {}),
     ...(Object.keys(generationConfig).length > 0 ? { generation_config: generationConfig } : {}),
     store: false,

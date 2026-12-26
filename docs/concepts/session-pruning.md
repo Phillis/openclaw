@@ -21,7 +21,7 @@ Long sessions accumulate tool output that inflates the context window. This incr
 
 Pruning is especially valuable for **Anthropic prompt caching**. It reduces the
 tool content that must be cached and keeps later requests on the reduced prefix.
-Direct Anthropic API-key requests use server-side clearing; other eligible routes
+Direct Anthropic API-key requests keep results by default; other eligible routes
 prune locally after the cache TTL expires.
 
 ## How it works
@@ -32,15 +32,17 @@ The request's provider, endpoint, and authentication determine where it runs.
 ### Direct Anthropic API-key requests
 
 For provider `anthropic` with the `anthropic-messages` API, API-key authentication,
-and the default endpoint or `api.anthropic.com`, OpenClaw delegates pruning to
-Anthropic's [server-side tool-result clearing](https://platform.claude.com/docs/en/build-with-claude/context-editing).
-OpenClaw opens no new client-side pruning rounds, and the server clears old
-results before the model sees them. Projections made earlier in the same session
+and the default endpoint or `api.anthropic.com`, OpenClaw keeps tool results until
+[compaction](/concepts/compaction) by default. This preserves the cached prompt
+and Claude's earlier thinking. OpenClaw opens no new client-side pruning rounds. Projections made earlier in the same session
 (for example on a proxy route, or restored from the transcript marker) still
 replay unchanged. Full local history is retained. `ttl` does
 not gate this path.
 
-OpenClaw derives the request parameters without adding config options:
+Set `agents.defaults.contextPruning.anthropicToolClearing: true` to opt in to
+Anthropic's [server-side tool-result clearing](https://platform.claude.com/docs/en/build-with-claude/context-editing).
+This can delay compaction, but rewriting the cached prompt can cost more than
+it saves. When enabled, OpenClaw sends these parameters:
 
 | Parameter           | Value                                                                                               |
 | ------------------- | --------------------------------------------------------------------------------------------------- |
@@ -57,8 +59,7 @@ the clearing edit comes before the compaction edit. Explicit caller-provided
 settings do not change the server's clearing policy.
 
 Clearing invalidates the prompt cache from the first cleared result;
-`clear_at_least` prevents a clearing event that would remove too few tokens to
-justify the new cache write. When clearing occurs, OpenClaw logs this info line:
+`clear_at_least` sets a minimum number of tokens to remove. When clearing occurs, OpenClaw logs this info line:
 
 ```text
 [anthropic] server-side context edit: cleared N tool results (M input tokens)
@@ -97,7 +98,7 @@ for results no longer in the active history; `/new` and session reset
 start without the old session's projections. Cache-TTL marker timestamps still
 support the existing cache and heartbeat bookkeeping.
 
-Two safety rules apply regardless of thresholds: the last three assistant turns are never pruned, and nothing before the session's first user message is ever pruned (protects bootstrap reads like `SOUL.md`/`USER.md`). The size thresholds and trim windows above are built-in behavior, not config keys; the configurable surface is `agents.defaults.contextPruning` (`mode`, `ttl`, `tools`, `hardClear`).
+Two safety rules apply regardless of thresholds: the last three assistant turns are never pruned, and nothing before the session's first user message is ever pruned (protects bootstrap reads like `SOUL.md`/`USER.md`). The size thresholds and trim windows above are built-in behavior, not config keys; the configurable surface is `agents.defaults.contextPruning` (`mode`, `ttl`, `tools`, `anthropicToolClearing`, `hardClear`).
 
 Only `toolResult` messages are eligible; normal conversation text is left alone. Use `agents.defaults.contextPruning.tools.{allow,deny}` to scope which tool names are prunable on either path.
 
@@ -114,17 +115,24 @@ attachments for history viewers.
 
 ## Smart defaults
 
-The bundled Anthropic plugin auto-configures pruning and heartbeat cadence the first time it resolves an Anthropic (or Claude CLI) auth profile, but only for fields you have not already set explicitly:
+The bundled Anthropic plugin supplies pruning defaults when it resolves an
+Anthropic (or Claude CLI) auth profile, but only for fields you have not set
+explicitly. It also supplies the initial cadence when setup provisions the
+ordinary proactive-check job:
 
-| Auth mode                                | `contextPruning.mode` | `contextPruning.ttl` | `heartbeat.every` |
-| ---------------------------------------- | --------------------- | -------------------- | ----------------- |
-| OAuth/token (including Claude CLI reuse) | `cache-ttl`           | `1h`                 | `1h`              |
-| API key                                  | `cache-ttl`           | `1h`                 | `30m`             |
+| Auth mode                                | `contextPruning.mode` | `contextPruning.ttl` | Initial proactive-check cadence |
+| ---------------------------------------- | --------------------- | -------------------- | ------------------------------- |
+| OAuth/token (including Claude CLI reuse) | `cache-ttl`           | `1h`                 | `1h`                            |
+| API key                                  | `cache-ttl`           | `1h`                 | `30m`                           |
 
-If you set `agents.defaults.contextPruning.mode` or `agents.defaults.heartbeat.every` yourself, OpenClaw does not override them. This auto-default only fires for Anthropic-family auth; other providers get pruning `off` unless you configure it.
+Explicit `agents.defaults.contextPruning.mode` remains authoritative. These
+pruning defaults apply only to Anthropic-family auth; other providers keep
+pruning off unless configured. Job cadence is stored once at provisioning;
+changing auth or provider later does not rewrite the job. Edit it with
+`openclaw automations edit <job-id> --every <duration>`.
 
 The seeded `ttl` applies to client-side pruning. Direct Anthropic API-key requests
-use the token thresholds above while retaining the same heartbeat defaults.
+use the token thresholds above only when server-side clearing is enabled.
 
 ## Enable or disable
 

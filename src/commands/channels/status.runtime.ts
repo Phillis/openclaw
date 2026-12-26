@@ -1,4 +1,3 @@
-// Runtime-only rendering and config fallback for `openclaw channels status`.
 import { asFiniteNumber } from "@openclaw/normalization-core/number-coercion";
 import {
   normalizeOptionalLowercaseString,
@@ -6,18 +5,37 @@ import {
 } from "@openclaw/normalization-core/string-coerce";
 import { formatDocsLink } from "../../../packages/terminal-core/src/links.js";
 import { theme } from "../../../packages/terminal-core/src/theme.js";
+import {
+  hasConfiguredUnavailableCredentialStatus,
+  hasResolvedCredentialValue,
+} from "../../channels/account-snapshot-fields.js";
+import { normalizeChatChannelId } from "../../channels/ids.js";
 import { normalizeChannelId } from "../../channels/plugins/index.js";
+import { listReadOnlyChannelPluginsForConfigAsync } from "../../channels/plugins/read-only.js";
+import {
+  resolveChannelAccountSnapshot,
+  buildReadOnlySourceChannelAccountSnapshot,
+} from "../../channels/plugins/status.js";
 import { resolveCommandConfigWithSecrets } from "../../cli/command-config-resolution.js";
 import { formatCliCommand } from "../../cli/command-format.js";
 import { getConfiguredChannelsCommandSecretTargetIds } from "../../cli/command-secret-targets.js";
-import { readConfigFileSnapshot } from "../../config/config.js";
+import { formatUnknownChannelMessage } from "../../cli/error-format.js";
+import { throwExpectedCliError } from "../../cli/expected-cli-error.js";
+import { prepareCliGatewayStateAccess } from "../../cli/gateway-rpc.runtime.js";
 import { collectChannelStatusIssues } from "../../infra/channels-status-issues.js";
 import { formatDurationCompact } from "../../infra/format-time/format-duration.js";
 import { formatTimeAgo } from "../../infra/format-time/format-relative.ts";
 import { formatPhoneNumberForCli } from "../../infra/phone-number-presentation.js";
-import { listConfiguredAnnounceChannelIdsForConfig } from "../../plugins/channel-plugin-ids.js";
+import {
+  listConfiguredAnnounceChannelIdsForConfig,
+  listExplicitConfiguredChannelIdsForConfig,
+} from "../../plugins/channel-plugin-ids.js";
+import { resolvePluginControlPlaneWorkspace } from "../../plugins/control-plane-workspace.js";
+import { resolveMissingOfficialExternalChannelPluginRepairHints } from "../../plugins/official-external-plugin-repair-hints.js";
 import { type RuntimeEnv, writeRuntimeJson } from "../../runtime.js";
-import { requireValidConfig } from "../config-validation.js";
+import { resolveTrustedChannelCatalogInput } from "../channel-setup/trusted-catalog.js";
+import { requireValidConfigFileSnapshot } from "../config-validation.js";
+import { parseChannelSelector } from "./channel-selector.js";
 import {
   appendBaseUrlBit,
   appendEnabledConfiguredLinkedBits,
@@ -27,7 +45,6 @@ import {
   type ChatChannel,
   NO_CONFIGURED_CHAT_CHANNELS_LINE,
 } from "./shared.js";
-import { formatConfigChannelsStatusLines } from "./status-config-format.js";
 import type { ChannelsStatusOptions } from "./status.js";
 
 function formatEventLoopBits(value: unknown): string | null {
@@ -60,7 +77,6 @@ function formatEventLoopBits(value: unknown): string | null {
     .join(" ");
 }
 
-/** Render gateway channel status payloads into terminal-friendly lines. */
 export function formatGatewayChannelsStatusLines(payload: Record<string, unknown>): string[] {
   const lines: string[] = [];
   lines.push(theme.success("Gateway reachable."));
@@ -191,8 +207,11 @@ export async function renderChannelsStatusFallback(params: {
   safeError: string;
   gatewayAuthUnavailable: boolean;
   expectedErrorOutput?: string;
+  signal?: AbortSignal;
 }): Promise<void> {
-  const { opts, runtime, safeError, gatewayAuthUnavailable, expectedErrorOutput } = params;
+  const { opts, runtime, safeError, gatewayAuthUnavailable, expectedErrorOutput, signal } = params;
+  signal?.throwIfAborted();
+  const channel = normalizeOptionalLowercaseString(parseChannelSelector(opts.channel));
   const fallbackReason = gatewayAuthUnavailable
     ? "Gateway auth unavailable; showing config-only status."
     : "Gateway not reachable; showing config-only status.";
@@ -202,22 +221,53 @@ export async function renderChannelsStatusFallback(params: {
         `${gatewayAuthUnavailable ? "Gateway auth unavailable" : "Gateway not reachable"}: ${safeError}`,
     );
   }
-  const cfg = await requireValidConfig(runtime, { observe: false });
-  if (!cfg) {
+  await prepareCliGatewayStateAccess();
+  signal?.throwIfAborted();
+  const snapshot = await requireValidConfigFileSnapshot(runtime, { observe: false });
+  signal?.throwIfAborted();
+  if (!snapshot) {
     return;
   }
-  const { resolvedConfig } = await resolveCommandConfigWithSecrets({
-    config: cfg,
+  const sourceConfig = snapshot.config;
+  const { resolvedConfig: cfg } = await resolveCommandConfigWithSecrets({
+    config: sourceConfig,
     commandName: "channels status",
-    targetIds: getConfiguredChannelsCommandSecretTargetIds(cfg),
+    targetIds: getConfiguredChannelsCommandSecretTargetIds(sourceConfig),
     mode: "read_only_status",
     runtime,
   });
-  const snapshot = await readConfigFileSnapshot({ observe: false });
-  const mode = cfg.gateway?.mode === "remote" ? "remote" : "local";
-  const requestedChannel = opts.channel
-    ? (normalizeChannelId(opts.channel) ?? normalizeOptionalLowercaseString(opts.channel))
-    : null;
+  signal?.throwIfAborted();
+  const mode = sourceConfig.gateway?.mode === "remote" ? "remote" : "local";
+  const known =
+    channel &&
+    (normalizeChannelId(channel) ??
+      normalizeChatChannelId(channel) ??
+      [sourceConfig, cfg]
+        .flatMap(listExplicitConfiguredChannelIdsForConfig)
+        .find((id) => normalizeOptionalLowercaseString(id) === channel) ??
+      resolveTrustedChannelCatalogInput(channel, {
+        cfg: sourceConfig,
+        workspaceDir: resolvePluginControlPlaneWorkspace({
+          config: sourceConfig,
+          env: process.env,
+        }).workspaceDir,
+        env: process.env,
+      })?.id);
+  const requestedChannel = normalizeOptionalLowercaseString(known) ?? channel;
+  const matches = (id: string) =>
+    !requestedChannel || normalizeOptionalLowercaseString(id) === requestedChannel;
+  const needsLookup = channel && !known;
+  const plugins = (
+    opts.json && !needsLookup
+      ? []
+      : await listReadOnlyChannelPluginsForConfigAsync(cfg, {
+          activationSourceConfig: sourceConfig,
+          includeSetupFallbackPlugins: true,
+        })
+  ).filter((plugin) => matches(plugin.id));
+  if (needsLookup && !plugins.length) {
+    throwExpectedCliError(formatUnknownChannelMessage({ channel }));
+  }
   if (opts.json) {
     writeRuntimeJson(runtime, {
       gatewayReachable: false,
@@ -226,20 +276,73 @@ export async function renderChannelsStatusFallback(params: {
       configOnly: true,
       config: { path: snapshot.path, mode },
       configuredChannels: listConfiguredAnnounceChannelIdsForConfig({
-        config: resolvedConfig,
-        activationSourceConfig: cfg,
+        config: cfg,
+        activationSourceConfig: sourceConfig,
         env: process.env,
-      }).filter((channelId) => !requestedChannel || channelId === requestedChannel),
+      }).filter(matches),
     });
     return;
   }
-  runtime.log(
-    (
-      await formatConfigChannelsStatusLines(
-        resolvedConfig,
-        { path: snapshot.path, mode },
-        { sourceConfig: cfg, channel: opts.channel, fallbackReason },
-      )
-    ).join("\n"),
+  const lines = [theme.warn(fallbackReason)];
+  if (snapshot.path) {
+    lines.push(`Config: ${snapshot.path}`);
+  }
+  lines.push(`Mode: ${mode}`, "");
+  const visibleChannelIds = new Set<string>();
+  const statusLinesStart = lines.length;
+  for (const plugin of plugins) {
+    visibleChannelIds.add(plugin.id);
+    for (const accountId of plugin.config.listAccountIds(cfg)) {
+      const sourceSnapshot = await buildReadOnlySourceChannelAccountSnapshot({
+        plugin,
+        cfg: sourceConfig,
+        accountId,
+      });
+      signal?.throwIfAborted();
+      const resolvedSnapshot = await resolveChannelAccountSnapshot({ plugin, cfg, accountId });
+      signal?.throwIfAborted();
+      const accountSnapshot =
+        sourceSnapshot &&
+        hasConfiguredUnavailableCredentialStatus(sourceSnapshot) &&
+        (!hasResolvedCredentialValue(resolvedSnapshot) ||
+          (sourceSnapshot.configured === true && resolvedSnapshot.configured === false))
+          ? sourceSnapshot
+          : resolvedSnapshot;
+      const bits: string[] = [];
+      appendEnabledConfiguredLinkedBits(bits, accountSnapshot);
+      appendModeBit(bits, accountSnapshot);
+      appendTokenSourceBits(bits, accountSnapshot);
+      appendBaseUrlBit(bits, accountSnapshot);
+      lines.push(
+        buildChannelAccountLine(plugin.id, accountSnapshot, bits, {
+          channelLabel: plugin.meta.label ?? plugin.id,
+        }),
+      );
+    }
+  }
+  const missingChannelIds = [
+    ...new Set([
+      ...listExplicitConfiguredChannelIdsForConfig(sourceConfig),
+      ...listExplicitConfiguredChannelIdsForConfig(cfg),
+    ]),
+  ].filter((channelId) => matches(channelId) && !visibleChannelIds.has(channelId));
+  const missingHints = resolveMissingOfficialExternalChannelPluginRepairHints({
+    config: cfg,
+    activationSourceConfig: sourceConfig,
+    channelIds: missingChannelIds,
+  });
+  if (missingHints.length > 0) {
+    lines.push("", theme.warn("Missing official external plugins:"));
+    for (const hint of missingHints) {
+      lines.push(`- ${hint.label}: ${hint.repairHint}`);
+    }
+  }
+  if (lines.length === statusLinesStart) {
+    lines.push(theme.muted(NO_CONFIGURED_CHAT_CHANNELS_LINE));
+  }
+  lines.push(
+    "",
+    `Tip: ${formatDocsLink("/cli/status", "status --deep")} adds gateway health checks to status output (requires a reachable gateway).`,
   );
+  runtime.log(lines.join("\n"));
 }

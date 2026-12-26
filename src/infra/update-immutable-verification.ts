@@ -10,7 +10,6 @@ import {
   resolveGatewayRestartProbeContext,
   waitForGatewayHttpReadiness,
 } from "../cli/daemon-cli/restart-health-probe.js";
-import { INTERRUPTED_UPDATE_SETTLE_PROBES } from "../cli/daemon-cli/restart-health.constants.js";
 import {
   inspectGatewayRestart,
   isSameGatewayRestartGeneration,
@@ -63,7 +62,6 @@ export type ImmutableGatewayObservation = {
   verification?: ImmutableGatewayVerification;
 };
 
-/** Read-only settlement: the caller owns publication, rollback, and the durable receipt. */
 export async function waitForImmutableGateway(params: {
   descriptor: ImmutableInstallDescriptor;
   generation: Pick<ImmutablePreparedGeneration, "path" | "sha">;
@@ -92,7 +90,6 @@ export async function waitForImmutableGateway(params: {
         return result("still-starting");
       case "version-mismatch":
       case "build-id-mismatch":
-      case "plugin-errors":
       case "channel-errors":
       case "stopped-free":
         return result("failed");
@@ -161,7 +158,6 @@ export async function waitForImmutableGateway(params: {
         probeContext: context,
         expectedVersion: version,
         expectedBuildId: buildId,
-        requirePluginHealth: true,
         requireChannelHealth: false,
       };
       waited = await waitForGatewayHealthyRestart({
@@ -169,7 +165,6 @@ export async function waitForImmutableGateway(params: {
         phase: "readiness:health",
         deadlineOutcome: "snapshot",
         requireRunningService: true,
-        settle: { probes: INTERRUPTED_UPDATE_SETTLE_PROBES },
       });
       if (!waited.healthy) {
         return inconclusive();
@@ -275,7 +270,6 @@ export async function waitForImmutableGateway(params: {
       };
     });
   } catch (error) {
-    // The process scope settles aborted native reads before a caller may consider rollback.
     await deadline.cleanup;
     params.assertCurrent();
     if (hasCommandProcessCleanupError(error) || deadline.cleanupStatus === "unknown") {

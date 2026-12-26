@@ -26,7 +26,14 @@ Source generation fails if a present channel secret-contract artifact cannot loa
 
 #### `agents`
 
+- `agents.defaults.sandbox.ssh.certificateData`
+- `agents.defaults.sandbox.ssh.identityData`
+- `agents.defaults.sandbox.ssh.knownHostsData`
 - `agents.entries.*.memory.search.remote.apiKey`
+- `agents.entries.*.sandbox.ssh.certificateData`
+- `agents.entries.*.sandbox.ssh.identityData`
+- `agents.entries.*.sandbox.ssh.knownHostsData`
+- `agents.entries.*.tools.github.app.privateKey`
 - `agents.entries.*.tts.personas.*.providers.*.apiKey`
 - `agents.entries.*.tts.providers.*.apiKey`
 
@@ -116,6 +123,8 @@ Source generation fails if a present channel secret-contract artifact cannot loa
 
 - `gateway.auth.password`
 - `gateway.auth.token`
+- `gateway.controlUi.github.token`
+- `gateway.remote.edgeAuth.*`
 - `gateway.remote.password`
 - `gateway.remote.token`
 
@@ -146,6 +155,7 @@ Source generation fails if a present channel secret-contract artifact cannot loa
 - `plugins.entries.codex.config.appServer.authToken`
 - `plugins.entries.codex.config.appServer.headers.*`
 - `plugins.entries.comfy.config.headers.*`
+- `plugins.entries.deepseek.config.webSearch.apiKey`
 - `plugins.entries.exa.config.webSearch.apiKey`
 - `plugins.entries.facetime.config.realtime.providers.*.apiKey`
 - `plugins.entries.firecrawl.config.webFetch.apiKey`
@@ -162,6 +172,7 @@ Source generation fails if a present channel secret-contract artifact cannot loa
 - `plugins.entries.team-reports.config.discord.token`
 - `plugins.entries.team-reports.config.github.token`
 - `plugins.entries.typesafe.config.apiKey`
+- `plugins.entries.voice-call.config.numbers.*.tts.providers.*.apiKey`
 - `plugins.entries.voice-call.config.realtime.providers.*.apiKey`
 - `plugins.entries.voice-call.config.streaming.providers.*.apiKey`
 - `plugins.entries.voice-call.config.tts.providers.*.apiKey`
@@ -172,10 +183,18 @@ Source generation fails if a present channel secret-contract artifact cannot loa
 
 - `skills.entries.*.apiKey`
 
+#### `storage`
+
+- `storage.locations.*.encryption.passphrase`
+
 #### `talk`
 
 - `talk.providers.*.apiKey`
 - `talk.realtime.providers.*.apiKey`
+
+#### `tools`
+
+- `tools.github.app.privateKey`
 
 #### `tts`
 

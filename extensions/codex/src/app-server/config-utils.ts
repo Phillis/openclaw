@@ -20,6 +20,14 @@ const PLAIN_DECIMAL_NUMBER_RE = /^[+-]?(?:(?:\d+\.?\d*)|(?:\.\d+))$/;
 
 export { readNonEmptyString, readRecord };
 
+export function appendCodexGitConfigParameters(base: string | undefined, parameters: string) {
+  return !base
+    ? parameters
+    : base === parameters || base.endsWith(` ${parameters}`)
+      ? base
+      : `${base} ${parameters}`;
+}
+
 export function isCodexFastServiceTier(value: unknown): boolean {
   return normalizeCodexServiceTier(value) === "priority";
 }
@@ -63,8 +71,6 @@ export function resolveArgs(
   if (Array.isArray(configArgs)) {
     return normalizeTrimmedStringList(configArgs);
   }
-  // v2026.9.1 string overrides preserve backslashes and accept unfinished quotes;
-  // applying shell escaping or strict quote validation would change existing argv.
   return splitCommandArgs(configArgs ?? envArgs ?? "", {
     allowUnclosedQuotes: true,
   });

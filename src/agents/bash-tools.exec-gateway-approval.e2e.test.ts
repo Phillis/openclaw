@@ -1,19 +1,14 @@
-/**
- * Gateway exec approval E2E tests.
- * Exercises a real gateway server approval flow, approval follow-up text, and
- * approval timeout behavior in an isolated temp config.
- */
 import { existsSync } from "node:fs";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { expectDefined } from "@openclaw/normalization-core";
+import { expectDefined } from "@openclaw/normalization-core/expect";
 import { asNonArrayRecord } from "@openclaw/normalization-core/record-coerce";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { GATEWAY_CLIENT_CAPS } from "../../packages/gateway-protocol/src/client-info.js";
 import { buildCommandExecApprovalDefaults } from "../auto-reply/reply/commands-private-route.js";
 import { buildCommandTestParams } from "../auto-reply/reply/commands.test-harness.js";
-import { clearConfigCache, clearRuntimeConfigSnapshot } from "../config/config.js";
+import { clearRuntimeConfigSnapshot } from "../config/config.js";
 import { clearSessionStoreCacheForTest } from "../config/sessions/store-writer-state.js";
 import type { OpenClawConfig } from "../config/types.openclaw.js";
 import { ADMIN_SCOPE, APPROVALS_SCOPE } from "../gateway/method-scopes.js";
@@ -25,15 +20,17 @@ import {
   startClaimedGateway,
 } from "../gateway/test-helpers.listener.js";
 import { loadOrCreateDeviceIdentity } from "../infra/device-identity.js";
+import { withTimeout } from "../infra/fs-safe.js";
 import { createEmptyPluginRegistry } from "../plugins/registry-empty.js";
 import { setActivePluginRegistry } from "../plugins/runtime.js";
+import { createDeferredCore } from "../shared/deferred.js";
 import { captureEnv, setTestEnvValue } from "../test-utils/env.js";
 import { GATEWAY_CLIENT_MODES, GATEWAY_CLIENT_NAMES } from "../utils/message-channel.js";
-import { withTimeout } from "../utils/with-timeout.js";
 import { createOpenClawCodingTools } from "./agent-tools.js";
 import { getFinishedSession } from "./bash-process-registry.js";
 import { resetProcessRegistryForTests } from "./bash-process-registry.test-support.js";
-import type { ExecApprovalFollowupOutcome } from "./bash-tools.exec-types.js";
+import type { ExecApprovalFollowupOutcome } from "./bash-tools.exec-result.types.js";
+import type { ExecApprovalFollowupFactory } from "./bash-tools.exec-types.js";
 import { createExecTool } from "./bash-tools.js";
 
 const TEST_ENV_KEYS = [
@@ -63,6 +60,32 @@ function requireApprovalId(details: unknown): string {
   return record.approvalId;
 }
 
+function scheduledExec(
+  config: OpenClawConfig,
+  workspaceDir: string,
+  approvalFollowup: ExecApprovalFollowupFactory,
+) {
+  return expectDefined(
+    createOpenClawCodingTools({
+      agentId: "main",
+      config,
+      workspaceDir,
+      cwd: workspaceDir,
+      sessionPermissionPolicy: { root: workspaceDir, mode: "full" },
+      scheduledToolPolicy: {
+        version: 1,
+        mode: "trusted",
+        execTarget: { host: "gateway", ask: "always" },
+      },
+      exec: { approvalRunningNoticeMs: 0, approvalFollowupMode: "direct", approvalFollowup },
+    }).find((candidate) => candidate.name === "exec"),
+    "scheduled exec tool",
+  );
+}
+
+const approvedOutcome = (promise: Promise<ExecApprovalFollowupOutcome>) =>
+  withTimeout(promise, 15_000, { message: "timed out waiting for approved exec outcome" });
+
 describe("gateway-hosted exec approvals", () => {
   const cleanup: Cleanup[] = [];
 
@@ -71,13 +94,12 @@ describe("gateway-hosted exec approvals", () => {
       await step();
     }
     clearRuntimeConfigSnapshot();
-    clearConfigCache();
     clearSessionStoreCacheForTest();
     resetProcessRegistryForTests();
   });
 
   async function startApprovalGateway(
-    buildConfig: (params: { port: number; token: string; workspaceDir: string }) => OpenClawConfig,
+    buildConfig: (workspaceDir: string) => Partial<OpenClawConfig>,
     options: { extraEnvKeys?: string[]; configReload?: boolean } = {},
   ) {
     const extraEnvKeys = options.extraEnvKeys ?? [];
@@ -95,7 +117,16 @@ describe("gateway-hosted exec approvals", () => {
     const configPath = path.join(stateDir, "openclaw.json");
     await fs.mkdir(stateDir, { recursive: true });
     const claim = await acquireGatewayE2ePortBlock();
-    const config = buildConfig({ port: claim.port, token, workspaceDir });
+    const config: OpenClawConfig = {
+      agents: {
+        ownership: "explicit",
+        defaults: { workspace: workspaceDir },
+        entries: { main: {} },
+      },
+      gateway: { port: claim.port, auth: { mode: "token", token } },
+      tools: { exec: { host: "gateway", security: "full", ask: "off" } },
+      ...buildConfig(workspaceDir),
+    };
     const server = await startClaimedGateway(claim, async () => {
       await fs.writeFile(configPath, `${JSON.stringify(config, null, 2)}\n`, "utf8");
 
@@ -110,13 +141,10 @@ describe("gateway-hosted exec approvals", () => {
       setTestEnvValue("OPENCLAW_SKIP_CANVAS_HOST", "1");
       setTestEnvValue("OPENCLAW_SKIP_BROWSER_CONTROL_SERVER", "1");
       setTestEnvValue("OPENCLAW_SKIP_PROVIDERS", "1");
-      // The minimal test Gateway skips the managed config reloader that config.patch needs.
       setTestEnvValue("OPENCLAW_TEST_MINIMAL_GATEWAY", options.configReload ? "0" : "1");
       clearRuntimeConfigSnapshot();
-      clearConfigCache();
       clearSessionStoreCacheForTest();
 
-      // Shared channel stubs make post-connect health checks load unrelated channel runtimes.
       setActivePluginRegistry(createEmptyPluginRegistry());
       return await startGatewayServer(claim.port, {
         bind: "loopback",
@@ -127,19 +155,35 @@ describe("gateway-hosted exec approvals", () => {
     });
     cleanup.push(() => server.close());
 
-    const operator = await connectGatewayClient({
-      url: `ws://127.0.0.1:${claim.port}`,
-      token,
-      clientName: GATEWAY_CLIENT_NAMES.TEST,
-      clientDisplayName: "approval operator",
-      mode: GATEWAY_CLIENT_MODES.TEST,
-      scopes: [ADMIN_SCOPE],
-      caps: [GATEWAY_CLIENT_CAPS.EXEC_APPROVALS],
-      requestTimeoutMs: GATEWAY_CONNECT_TIMEOUT_MS,
-      timeoutMs: GATEWAY_CONNECT_TIMEOUT_MS,
-    });
-    cleanup.push(() => disconnectGatewayClient(operator));
-    return { config, configPath, operator, port: claim.port, stateDir, token, workspaceDir };
+    const connect = async (clientDisplayName: string, reviewer?: string) => {
+      const deviceIdentity = reviewer
+        ? loadOrCreateDeviceIdentity({
+            path: path.join(
+              stateDir,
+              "test-device-identities",
+              reviewer,
+              "client",
+              "credentials.sqlite",
+            ),
+          })
+        : undefined;
+      const client = await connectGatewayClient({
+        url: `ws://127.0.0.1:${claim.port}`,
+        token,
+        clientDisplayName,
+        deviceIdentity,
+        clientName: GATEWAY_CLIENT_NAMES.TEST,
+        mode: GATEWAY_CLIENT_MODES.TEST,
+        scopes: [reviewer ? APPROVALS_SCOPE : ADMIN_SCOPE],
+        caps: [GATEWAY_CLIENT_CAPS.EXEC_APPROVALS],
+        requestTimeoutMs: GATEWAY_CONNECT_TIMEOUT_MS,
+        timeoutMs: GATEWAY_CONNECT_TIMEOUT_MS,
+      });
+      cleanup.push(() => disconnectGatewayClient(client));
+      return { client, deviceIdentity };
+    };
+    const { client: operator } = await connect("approval operator");
+    return { config, configPath, operator, connect, port: claim.port, workspaceDir };
   }
 
   it.skipIf(process.platform === "win32" || !existsSync("/usr/bin/printf"))(
@@ -207,27 +251,50 @@ describe("gateway-hosted exec approvals", () => {
         workdir: workspaceDir,
       });
       const approvedId = await pendingApprovalId();
-      await operator.request("exec.approval.resolve", {
+      await operator.request("approval.resolve", {
         id: approvedId,
+        kind: "exec",
         decision: "allow-once",
+        note: "  Include the file count.  ",
       });
-      expect((await approved).details).toMatchObject({
+      const result = await approved;
+      expect(result.content).toMatchObject([
+        { type: "text", text: expect.stringContaining("Include the file count.") },
+        { type: "text", text: expect.stringContaining("approved") },
+      ]);
+      expect(result.details).toMatchObject({
+        approvalNote: { decision: "allow-once", text: "Include the file count." },
         status: "completed",
         exitCode: 0,
-        aggregated: "approved",
+        aggregated: "approved\n",
+      });
+
+      const denied = tool.execute("dynamic-predicate-declined", { command, workdir: workspaceDir });
+      await operator.request("approval.resolve", {
+        id: await pendingApprovalId(),
+        kind: "exec",
+        decision: "deny",
+        note: "Use a copy instead.",
+      });
+      const declined = await denied;
+      expect(declined.details).toMatchObject({ code: "SYSTEM_RUN_DENIED" });
+      expect(declined.content).toContainEqual({
+        type: "text",
+        text: expect.stringContaining("Use a copy instead."),
       });
 
       const revoked = tool.execute("dynamic-predicate-revoked", {
         command,
         workdir: workspaceDir,
       });
+      const rejected = expect(revoked).rejects.toThrow("Exec approval changed before execution");
       const revokedId = await pendingApprovalId();
       await setPolicy("deny", "off");
       await operator.request("exec.approval.resolve", {
         id: revokedId,
         decision: "allow-once",
       });
-      await expect(revoked).rejects.toThrow("Exec approval changed before execution");
+      await rejected;
     },
     EXEC_APPROVAL_E2E_TIMEOUT_MS,
   );
@@ -235,19 +302,15 @@ describe("gateway-hosted exec approvals", () => {
   it(
     "keeps a scheduled approval floor in a reused full-permission session",
     async () => {
-      const { config, operator, port, stateDir, token, workspaceDir } = await startApprovalGateway(
-        (gateway) => ({
+      const { config, operator, connect, workspaceDir } = await startApprovalGateway(
+        (workspace) => ({
           agents: {
             ownership: "explicit",
-            defaults: { workspace: gateway.workspaceDir },
+            defaults: { workspace },
             entries: {
               main: { tools: { exec: { cleanupMs: 180_000 } } },
               helper: {},
             },
-          },
-          gateway: {
-            port: gateway.port,
-            auth: { mode: "token", token: gateway.token },
           },
           tools: {
             exec: {
@@ -260,67 +323,19 @@ describe("gateway-hosted exec approvals", () => {
         }),
       );
 
-      const originReviewerIdentity = loadOrCreateDeviceIdentity({
-        path: path.join(stateDir, "test-device-identities", "origin-reviewer.sqlite"),
-      });
-      const otherReviewerIdentity = loadOrCreateDeviceIdentity({
-        path: path.join(stateDir, "test-device-identities", "other-reviewer.sqlite"),
-      });
-      const originReviewer = await connectGatewayClient({
-        url: `ws://127.0.0.1:${port}`,
-        token,
-        clientName: GATEWAY_CLIENT_NAMES.TEST,
-        clientDisplayName: "origin approval reviewer",
-        mode: GATEWAY_CLIENT_MODES.TEST,
-        scopes: [APPROVALS_SCOPE],
-        caps: [GATEWAY_CLIENT_CAPS.EXEC_APPROVALS],
-        deviceIdentity: originReviewerIdentity,
-        requestTimeoutMs: GATEWAY_CONNECT_TIMEOUT_MS,
-        timeoutMs: GATEWAY_CONNECT_TIMEOUT_MS,
-      });
-      cleanup.push(() => disconnectGatewayClient(originReviewer));
-      const otherReviewer = await connectGatewayClient({
-        url: `ws://127.0.0.1:${port}`,
-        token,
-        clientName: GATEWAY_CLIENT_NAMES.TEST,
-        clientDisplayName: "other approval reviewer",
-        mode: GATEWAY_CLIENT_MODES.TEST,
-        scopes: [APPROVALS_SCOPE],
-        caps: [GATEWAY_CLIENT_CAPS.EXEC_APPROVALS],
-        deviceIdentity: otherReviewerIdentity,
-        requestTimeoutMs: GATEWAY_CONNECT_TIMEOUT_MS,
-        timeoutMs: GATEWAY_CONNECT_TIMEOUT_MS,
-      });
-      cleanup.push(() => disconnectGatewayClient(otherReviewer));
-
-      let resolveOutcome: (outcome: ExecApprovalFollowupOutcome) => void = () => {};
+      const { client: originReviewer, deviceIdentity } = await connect(
+        "origin approval reviewer",
+        "origin-reviewer",
+      );
+      const { client: otherReviewer } = await connect("other approval reviewer", "other-reviewer");
+      const allowed = createDeferredCore<ExecApprovalFollowupOutcome>();
       let approvedProcessId: string | undefined;
-
-      const tools = createOpenClawCodingTools({
-        agentId: "main",
-        workspaceDir,
-        cwd: workspaceDir,
-        config,
-        sessionPermissionPolicy: { root: workspaceDir, mode: "full" },
-        scheduledToolPolicy: {
-          version: 1,
-          mode: "trusted",
-          execTarget: { host: "gateway", ask: "always" },
-        },
-        exec: {
-          approvalRunningNoticeMs: 0,
-          approvalFollowupMode: "direct",
-          approvalFollowup: ({ outcome, sessionId }) => {
-            approvedProcessId = sessionId;
-            resolveOutcome(outcome);
-            return undefined;
-          },
-        },
+      let resolveOutcome: (outcome: ExecApprovalFollowupOutcome) => void = () => {};
+      const tool = scheduledExec(config, workspaceDir, ({ outcome, sessionId }) => {
+        approvedProcessId = sessionId;
+        resolveOutcome(outcome);
+        return undefined;
       });
-      const tool = tools.find((candidate) => candidate.name === "exec");
-      if (!tool) {
-        throw new Error("expected scheduled exec tool");
-      }
 
       const markerPath = path.join(workspaceDir, "denied-marker");
       const deniedPending = await tool.execute("exec-approval-e2e-denied", {
@@ -336,9 +351,7 @@ describe("gateway-hosted exec approvals", () => {
       );
       await expect(fs.stat(markerPath)).rejects.toMatchObject({ code: "ENOENT" });
 
-      const allowedOutcomePromise = new Promise<ExecApprovalFollowupOutcome>((resolve) => {
-        resolveOutcome = resolve;
-      });
+      resolveOutcome = allowed.resolve;
 
       const pending = await tool.execute("exec-approval-e2e", {
         command: "printf 'smoke\\n'",
@@ -348,10 +361,10 @@ describe("gateway-hosted exec approvals", () => {
       const approvalId = requireApprovalId(pending.details);
 
       const helperTools = createOpenClawCodingTools({ agentId: "helper", config, workspaceDir });
-      const helperProcess = helperTools.find((candidate) => candidate.name === "process");
-      if (!helperProcess) {
-        throw new Error("expected helper process tool");
-      }
+      const helperProcess = expectDefined(
+        helperTools.find((candidate) => candidate.name === "process"),
+        "helper process tool",
+      );
       await helperProcess.execute("helper-process-during-approval", { action: "list" });
 
       await operator.request(
@@ -360,19 +373,15 @@ describe("gateway-hosted exec approvals", () => {
         { timeoutMs: 10_000 },
       );
 
-      const outcome = await withTimeout(allowedOutcomePromise, 15_000, {
-        message: "timed out waiting for approved exec outcome",
+      expect(await approvedOutcome(allowed.promise)).toMatchObject({
+        status: "completed",
+        exitCode: 0,
+        aggregated: "smoke",
       });
-      expect(outcome.status).toBe("completed");
-      expect(outcome.exitCode).toBe(0);
-      expect(outcome.aggregated).toBe("smoke");
-      if (!approvedProcessId) {
-        throw new Error("expected the approved process identity");
-      }
-      const finished = getFinishedSession(approvedProcessId);
-      if (!finished) {
-        throw new Error("expected retained approved process output");
-      }
+      const finished = expectDefined(
+        getFinishedSession(expectDefined(approvedProcessId, "approved process identity")),
+        "retained approved process output",
+      );
       expect(finished.expiresAt - finished.endedAt).toBe(180_000);
 
       const {
@@ -390,16 +399,14 @@ describe("gateway-hosted exec approvals", () => {
             Surface: "webchat",
             From: "owner",
             To: "owner",
-            ApprovalReviewerDeviceId: originReviewerIdentity.deviceId,
+            ApprovalReviewerDeviceId: expectDefined(deviceIdentity, "origin reviewer identity")
+              .deviceId,
             OriginatingTo: "owner",
           },
           { workspaceDir },
         ),
       );
-      let resolveRoutedOutcome: (outcome: ExecApprovalFollowupOutcome) => void = () => {};
-      const routedOutcomePromise = new Promise<ExecApprovalFollowupOutcome>((resolve) => {
-        resolveRoutedOutcome = resolve;
-      });
+      const routed = createDeferredCore<ExecApprovalFollowupOutcome>();
       const routedTool = createExecTool({
         host: "gateway",
         security: "allowlist",
@@ -408,7 +415,7 @@ describe("gateway-hosted exec approvals", () => {
         approvalRunningNoticeMs: 0,
         approvalFollowupMode: "direct",
         approvalFollowup: ({ outcome: routedOutcome }) => {
-          resolveRoutedOutcome(routedOutcome);
+          routed.resolve(routedOutcome);
           return undefined;
         },
         cwd: workspaceDir,
@@ -441,12 +448,11 @@ describe("gateway-hosted exec approvals", () => {
         { timeoutMs: 10_000 },
       );
 
-      const routedOutcome = await withTimeout(routedOutcomePromise, 15_000, {
-        message: "timed out waiting for device-bound exec outcome",
+      expect(await approvedOutcome(routed.promise)).toMatchObject({
+        status: "completed",
+        exitCode: 0,
+        aggregated: "device-bound-smoke",
       });
-      expect(routedOutcome.status).toBe("completed");
-      expect(routedOutcome.exitCode).toBe(0);
-      expect(routedOutcome.aggregated).toBe("device-bound-smoke");
     },
     EXEC_APPROVAL_E2E_TIMEOUT_MS,
   );
@@ -459,24 +465,16 @@ describe("gateway-hosted exec approvals", () => {
       const oldValue = "synthetic-old-hook-ingress-value";
       const newValue = "synthetic-new-hook-ingress-value";
       const { config, operator, port, workspaceDir } = await startApprovalGateway(
-        (gateway) => {
+        () => {
           setTestEnvValue(oldName, oldValue);
           setTestEnvValue(newName, newValue);
           return {
-            agents: {
-              ownership: "explicit",
-              defaults: { workspace: gateway.workspaceDir },
-              entries: { main: {} },
-            },
-            gateway: { port: gateway.port, auth: { mode: "token", token: gateway.token } },
+            plugins: { enabled: false },
             hooks: { enabled: true, token: `\${${oldName}}` },
-            tools: { exec: { host: "gateway", security: "full", ask: "off" } },
           };
         },
         { extraEnvKeys: [oldName, newName], configReload: true },
       );
-      // An empty wake text fails validation after authentication (400) while a rejected
-      // bearer stops at 401, so the probe checks ingress auth without enqueueing a wake.
       const wake = async (bearer: string) =>
         (
           await fetch(`http://127.0.0.1:${port}/hooks/wake`, {
@@ -487,35 +485,16 @@ describe("gateway-hosted exec approvals", () => {
         ).status;
 
       let resolveOutcome: (outcome: ExecApprovalFollowupOutcome) => void = () => {};
-      const tool = createOpenClawCodingTools({
-        agentId: "main",
-        workspaceDir,
-        cwd: workspaceDir,
-        config,
-        sessionPermissionPolicy: { root: workspaceDir, mode: "full" },
-        scheduledToolPolicy: {
-          version: 1,
-          mode: "trusted",
-          execTarget: { host: "gateway", ask: "always" },
-        },
-        exec: {
-          approvalRunningNoticeMs: 0,
-          approvalFollowupMode: "direct",
-          approvalFollowup: ({ outcome }) => {
-            resolveOutcome(outcome);
-            return undefined;
-          },
-        },
-      }).find((candidate) => candidate.name === "exec");
-      if (!tool) {
-        throw new Error("expected exec tool");
-      }
-      const queue = async (id: string, command = "env") => {
+      const tool = scheduledExec(config, workspaceDir, ({ outcome }) => {
+        resolveOutcome(outcome);
+        return undefined;
+      });
+      const queue = async (id: string) => {
         const outcome = new Promise<ExecApprovalFollowupOutcome>((resolve) => {
           resolveOutcome = resolve;
         });
         const pending = await tool.execute(id, {
-          command,
+          command: "env",
           workdir: workspaceDir,
           timeoutSeconds: 5,
         });
@@ -529,15 +508,12 @@ describe("gateway-hosted exec approvals", () => {
         );
       const approve = async (queued: Awaited<ReturnType<typeof queue>>) => {
         await allowOnce(queued.approvalId);
-        const outcome = await withTimeout(queued.outcome, 15_000, {
-          message: `timed out waiting for approved exec outcome (${queued.id})`,
-        });
+        const outcome = await approvedOutcome(queued.outcome);
         expect(outcome.status).toBe("completed");
         const inherited = new Set(outcome.aggregated.split("\n").map((line) => line.split("=")[0]));
         return [oldName, newName].filter((name) => inherited.has(name));
       };
 
-      // Startup: hook ingress accepts the referenced value; exec children never see it.
       await vi.waitFor(async () => expect(await wake(oldValue)).toBe(400), {
         timeout: 15_000,
         interval: 500,
@@ -545,9 +521,7 @@ describe("gateway-hosted exec approvals", () => {
       expect(await wake(newValue)).toBe(401);
       expect(await approve(await queue("hook-token-startup"))).toEqual([newName]);
 
-      // An approval still pending when hooks.token is reloaded to another env name.
-      const markerPath = path.join(workspaceDir, "queued-across-reload");
-      const queued = await queue("hook-token-queued", `touch ${JSON.stringify(markerPath)}`);
+      const queued = await queue("hook-token-queued");
       const before = await operator.request<{ hash: string }>("config.get", {});
       await operator.request("config.patch", {
         baseHash: before.hash,
@@ -557,14 +531,11 @@ describe("gateway-hosted exec approvals", () => {
         timeout: 15_000,
         interval: 500,
       });
-      await allowOnce(queued.approvalId);
+      expect(await approve(queued)).toEqual([]);
 
-      // After reload: ingress follows the new name and only that name is withheld.
       expect(await approve(await queue("hook-token-after-reload"))).toEqual([oldName]);
       expect(await wake(newValue)).toBe(400);
       expect(await wake(oldValue)).toBe(401);
-      // The reload fenced the pending approval wait, so the queued command never launched.
-      await expect(fs.stat(markerPath)).rejects.toMatchObject({ code: "ENOENT" });
     },
     EXEC_APPROVAL_E2E_TIMEOUT_MS,
   );

@@ -1,4 +1,5 @@
 import type { SessionStoreTarget } from "../config/sessions/targets.js";
+import { getDatabaseEngineInput } from "../infra/database-engine/context.js";
 import { formatErrorMessage } from "../infra/errors.js";
 import {
   type ActiveSessionSqliteMigrationRun,
@@ -10,7 +11,7 @@ import {
   resolveTargetSqlitePath,
   scanReadOnlySqliteActiveTranscriptFiles,
 } from "../infra/session-sqlite-migration-readers.js";
-import { closeOpenClawAgentDatabaseByPath } from "../state/openclaw-agent-db.js";
+import { closeOpenClawAgentDatabaseByPathAsync } from "../state/openclaw-agent-db.js";
 import { compactDoctorSessionSqliteTarget } from "./doctor-session-sqlite-compact.js";
 import { resolveActiveSqliteTranscriptFile } from "./doctor-session-sqlite-transcript-file.js";
 import type {
@@ -99,7 +100,7 @@ export function appendSqliteDbStats(
   target: SessionStoreTarget,
   report: DoctorSessionSqliteTargetReport,
 ): void {
-  const result = readOnlySqliteDbStats(target);
+  const result = readOnlySqliteDbStats(target, "quick");
   if (!result.ok) {
     report.issues.push({
       code: "sqlite_corrupt",
@@ -126,7 +127,10 @@ export async function compactSqliteDatabase(
 ): Promise<void> {
   try {
     if (options.operation === "import-finalize") {
-      closeOpenClawAgentDatabaseByPath(resolveTargetSqlitePath(target));
+      if (getDatabaseEngineInput("agent")) {
+        return;
+      }
+      await closeOpenClawAgentDatabaseByPathAsync(resolveTargetSqlitePath(target));
     }
     report.compact = await compactDoctorSessionSqliteTarget(target, options);
   } catch (err) {

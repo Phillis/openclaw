@@ -15,15 +15,6 @@ import {
 
 type MatrixMonitorStatusSink = (patch: ChannelAccountSnapshot) => void;
 
-function cloneLastDisconnect(
-  value: ChannelAccountSnapshot["lastDisconnect"],
-): ChannelAccountSnapshot["lastDisconnect"] {
-  if (!value || typeof value === "string") {
-    return value ?? null;
-  }
-  return { ...value };
-}
-
 function formatSyncError(error: unknown): string | null {
   if (!error) {
     return null;
@@ -34,13 +25,10 @@ function formatSyncError(error: unknown): string | null {
   return formatErrorMessage(error);
 }
 
-export type MatrixMonitorStatusController = ReturnType<typeof createMatrixMonitorStatusController>;
-
 export function createMatrixMonitorStatusController(params: {
   accountId: string;
   baseUrl?: string;
   statusSink?: MatrixMonitorStatusSink;
-  deferReadyUntilStartupComplete?: boolean;
 }) {
   const status: ChannelAccountSnapshot = {
     accountId: params.accountId,
@@ -54,13 +42,10 @@ export function createMatrixMonitorStatusController(params: {
   };
 
   const emit = () => {
-    params.statusSink?.({
-      ...status,
-      lastDisconnect: cloneLastDisconnect(status.lastDisconnect),
-    });
+    params.statusSink?.({ ...status });
   };
 
-  let startupComplete = params.deferReadyUntilStartupComplete !== true;
+  let startupComplete = false;
   let pendingReadyAt: number | null = null;
   let pendingTransportActivity = false;
 
@@ -98,8 +83,6 @@ export function createMatrixMonitorStatusController(params: {
     pendingTransportActivity = false;
     const tokenInvalidated = isMatrixAccessTokenInvalidatedError(paramsLocal.error);
     if (status.lifecycle === "blocked" && status.terminalDisconnect === true && !tokenInvalidated) {
-      // The invalidated-token diagnosis is authoritative until a ready sync proves recovery.
-      // Late startup timeouts must not re-enable supervisor restarts or hide the auth failure.
       status.connected = false;
       status.lastEventAt = at;
       emit();
@@ -138,9 +121,6 @@ export function createMatrixMonitorStatusController(params: {
     },
     noteSyncState(state: MatrixSyncState, error?: unknown, at = Date.now()) {
       if (isMatrixReadySyncState(state)) {
-        // matrix-js-sdk emits SYNCING after each successful /sync response.
-        // PREPARED can be cache-backed and CATCHUP is a lifecycle bridge, so
-        // neither should refresh transport liveness.
         noteConnected(at, { transportActivity: state === "SYNCING" });
         return;
       }
@@ -148,8 +128,6 @@ export function createMatrixMonitorStatusController(params: {
         noteDisconnected({ state, at, error });
         return;
       }
-      // Unknown future SDK states inherit the current connectivity bit until the
-      // SDK classifies them as ready or disconnected. Avoid guessing here.
       status.lastEventAt = at;
       status.healthState = state.toLowerCase();
       emit();

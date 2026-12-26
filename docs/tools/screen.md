@@ -12,15 +12,17 @@ The `screen` tool lets an agent arrange the browser-based Control UI. It is a
 typed layout and navigation surface, not screenshot capture or browser
 automation.
 
-The tool is exposed only when the originating client advertises the
-`ui-commands` capability. The selected person's requesting Control UI must still be
+The full tool is exposed when the originating client advertises the
+`ui-commands` capability. Compatible iOS and Android builds advertise
+`ui-desktop-commands` for the narrower desktop presentation surface described
+below. The selected person's requesting Control UI must still be
 connected when the tool runs; otherwise the Gateway returns `UNAVAILABLE`.
 
 A client advertises `ui-commands` in the `caps` array it sends during the
 Gateway connect handshake (see
 [Gateway protocol](/gateway/protocol/rpc-methods#rpc-method-families)). The
 bundled Control UI advertises it already, so there is nothing to turn on there.
-A client that does not advertise it is never offered `screen`, so the tool is
+A client that advertises neither capability is never offered `screen`, so the tool is
 absent rather than failing at call time.
 
 ## Actions
@@ -54,8 +56,22 @@ asks them if it is unclear.
 For a native application running on an attached environment, use `desktop_show`
 with its `environmentId`. For a web application, open a portal for the server's
 port, then use `portal_show` with the returned `portalId`. The selected view opens
-in that conversation's side panel. Hiding a view does not stop its application,
-close the portal, or release the environment.
+in that conversation's side panel, only while the person is viewing that
+conversation. Session-targeted panel commands never navigate: if the person has
+moved to another conversation or page, the command is ignored rather than
+replayed when they return. Use `navigate` only when the person asks to switch
+conversations. Hiding a view does not stop its application, close the portal, or
+release the environment.
+
+Panel show actions accept `expanded: true` to fill the conversation pane and
+`expanded: false` to restore split view. Expansion keeps the selected panel, its
+tabs, and its dock. For desktop and portal presentation changes, omit `dock` to
+retain the existing dock; showing either panel without `expanded` still defaults
+to the right sidebar.
+
+```json
+{ "action": "browser_show", "expanded": true }
+```
 
 The desktop panel and computer tools address the same environment. `screen`
 only presents it; computer tools perform clicks, typing, and screenshots.
@@ -69,11 +85,35 @@ application from the portal list.
 A successful command returns `{ "ok": true }` after the Gateway sends
 the typed `ui.command` event to the requesting browser.
 
+## Native desktop presentation
+
+Native clients that advertise `ui-desktop-commands` expose only `desktop_show`
+and `desktop_hide`. This requires a compatible app build as well as Gateway
+support. A show command requires the exact `environmentId` source ID:
+
+```json
+{ "action": "desktop_show", "environmentId": "gateway" }
+```
+
+Use `node:<nodeId>` for a paired Mac, Windows, or Linux node, and the observed
+cloud environment ID for an attached desktop. The native shell presents its
+existing view-only desktop viewer. The human chooses **Take control** explicitly.
+This route is for requests to see a desktop; it does not create or answer a
+required-action question. A dispatched command confirms delivery to the requesting
+connection, not that authentication or the first visible image has completed.
+
+The command is consumed only by the requesting foreground conversation on the
+current Gateway connection. Session changes, backgrounding, and reconnects do
+not replay it. Desktop authentication, pairing, provider setup, OS permissions,
+and Android's refusal of fingerprint-pinned embedded pages remain unchanged.
+
 ## Routing and security
 
 Commands change only the selected person's requesting Control UI connection. Other
 people's dashboards and your other tabs keep their current view. `sessionKey`
-chooses which session to open; it does not choose the recipient.
+chooses the target session; it does not choose the recipient. Panel commands
+leave the foreground conversation and page unchanged; navigation is a separate
+action.
 
 The Gateway captures the browser target when it accepts the message and keeps
 it with queued turns and worker execution. If that browser disconnects or the

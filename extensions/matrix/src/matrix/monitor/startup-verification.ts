@@ -1,5 +1,6 @@
 import path from "node:path";
 import { formatErrorMessage } from "openclaw/plugin-sdk/error-runtime";
+import { resolveDateTimestampMs } from "openclaw/plugin-sdk/number-runtime";
 import { getMatrixRuntime } from "../../runtime.js";
 import type { MatrixConfig } from "../../types.js";
 import { recordCurrentStorageMetaDeviceId, resolveMatrixStoragePaths } from "../client/storage.js";
@@ -28,15 +29,11 @@ type MatrixStartupVerificationState = {
 export type MatrixStartupVerificationOutcome =
   | {
       kind: "disabled" | "verified" | "cooldown" | "pending" | "requested" | "request-failed";
-      verification: MatrixOwnDeviceVerificationStatus;
-      requestId?: string;
-      transactionId?: string;
       error?: string;
       retryAfterMs?: number;
     }
   | {
       kind: "unsupported";
-      verification?: undefined;
     };
 
 function createStartupVerificationStore(params: { env?: NodeJS.ProcessEnv; stateDir?: string }) {
@@ -84,7 +81,6 @@ export async function ensureMatrixStartupVerification(params: {
   accountConfig: Pick<MatrixConfig, "startupVerification" | "startupVerificationCooldownHours">;
   env?: NodeJS.ProcessEnv;
   nowMs?: number;
-  stateDir?: string;
   stateFilePath?: string;
 }): Promise<MatrixStartupVerificationOutcome> {
   if (params.auth.encryption !== true || !params.client.crypto) {
@@ -97,14 +93,13 @@ export async function ensureMatrixStartupVerification(params: {
     const storagePaths = await resolveMatrixStoragePaths({
       ...params.auth,
       env: params.env,
-      stateDir: params.stateDir,
     });
     statePath = path.join(storagePaths.rootDir, STARTUP_VERIFICATION_STATE_FILENAME);
   }
   await assertMatrixSupportedStateFile(statePath);
   const stateLocation = {
     env: params.env,
-    stateDir: params.stateDir ?? path.dirname(statePath),
+    stateDir: path.dirname(statePath),
   };
   const stateKey = params.auth.accountId.trim() || "default";
   const mode = params.accountConfig.startupVerification ?? DEFAULT_STARTUP_VERIFICATION_MODE;
@@ -114,7 +109,6 @@ export async function ensureMatrixStartupVerification(params: {
       .catch(() => {});
     return {
       kind: verification.verified ? "verified" : "disabled",
-      verification,
     };
   }
 
@@ -124,7 +118,6 @@ export async function ensureMatrixStartupVerification(params: {
   ) {
     return {
       kind: "pending",
-      verification,
     };
   }
 
@@ -134,7 +127,7 @@ export async function ensureMatrixStartupVerification(params: {
       DEFAULT_STARTUP_VERIFICATION_COOLDOWN_HOURS,
   );
   const cooldownMs = cooldownHours * 60 * 60 * 1000;
-  const nowMs = params.nowMs ?? Date.now();
+  const nowMs = resolveDateTimestampMs(params.nowMs);
   const attemptedAt = new Date(nowMs).toISOString();
   const value = await createStartupVerificationStore(stateLocation).lookup(stateKey);
   const state = value && typeof value === "object" ? value : null;
@@ -151,7 +144,6 @@ export async function ensureMatrixStartupVerification(params: {
   if (retryAfterMs !== undefined) {
     return {
       kind: "cooldown",
-      verification,
       retryAfterMs,
     };
   }
@@ -179,16 +171,12 @@ export async function ensureMatrixStartupVerification(params: {
     });
     return {
       kind: "requested",
-      verification,
-      requestId: request.id,
-      transactionId: request.transactionId ?? undefined,
     };
   } catch (err) {
     const error = formatErrorMessage(err);
     await writeState({ outcome: "failed", error }).catch(() => {});
     return {
       kind: "request-failed",
-      verification,
       error,
     };
   }

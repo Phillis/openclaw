@@ -1,6 +1,8 @@
 import { defineCodexBuildState } from "../build-state.js";
 import type { CodexAppServerClient } from "./client.js";
 
+export const CODEX_THREAD_UNLOAD_CONFIRMATION_TIMEOUT_MS = 10_000;
+
 const MAX_CLOSED_THREAD_RECEIPTS = 256;
 const closureState = defineCodexBuildState("openclaw.codexAppServerClosedThreads", () => ({
   closedThreadsByClient: new WeakMap<CodexAppServerClient, Set<string>>(),
@@ -12,11 +14,7 @@ function recordCodexAppServerThreadClosed(client: CodexAppServerClient, threadId
   receipts.delete(threadId);
   receipts.add(threadId);
   while (receipts.size > MAX_CLOSED_THREAD_RECEIPTS) {
-    const oldest = receipts.values().next();
-    if (oldest.done) {
-      break;
-    }
-    receipts.delete(oldest.value);
+    receipts.delete(receipts.values().next().value!);
   }
   closureState.closedThreadsByClient.set(client, receipts);
 }

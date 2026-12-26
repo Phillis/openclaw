@@ -1,8 +1,6 @@
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { extractErrorCode } from "@openclaw/normalization-core/error-coercion";
 import { materializeErrorStack } from "../infra/error-graph-internal.js";
-import { pruneMapToMaxSize } from "../infra/map-size.js";
 import { AsyncWorkScope, runOutsideAsyncWorkScope } from "../shared/async-work-scope.js";
 import { createDeferredCore } from "../shared/deferred.js";
 import { resolveGlobalSingleton } from "../shared/global-singleton.js";
@@ -15,7 +13,10 @@ import type { PluginSourceCacheRecord } from "./plugin-cache-artifacts.js";
 import type { PluginCacheFact } from "./plugin-cache-management.js";
 import { createPluginCacheSdk } from "./plugin-cache-sdk.js";
 import type { PluginCache, PluginRootCacheRecord } from "./plugin-cache.types.js";
-import { PluginInstanceDrainTimeoutError } from "./plugin-instance-error.js";
+import {
+  PluginInstanceDrainTimeoutError,
+  PluginInventoryRetiredError,
+} from "./plugin-instance-error.js";
 import {
   createPluginExecutionFrame,
   getPluginExecutionFrame,
@@ -23,21 +24,8 @@ import {
   runWithPluginExecutionFrame,
 } from "./plugin-instance-invocation.js";
 import type { PluginInstanceResource } from "./plugin-instance.types.js";
-import type { PluginMetadataSnapshot } from "./plugin-metadata-snapshot.types.js";
 
 export type { PluginCache } from "./plugin-cache.types.js";
-
-const PLUGIN_CACHE_FACT_INVALIDATED = "PLUGIN_CACHE_FACT_INVALIDATED";
-
-/** Read-scope invalidation cancels its preparation. */
-export class PluginCacheFactInvalidatedError extends Error {
-  readonly code = PLUGIN_CACHE_FACT_INVALIDATED;
-}
-
-export function isPluginCacheFactInvalidatedError(error: unknown): boolean {
-  // Shared fact promises can originate in another source/require module graph.
-  return extractErrorCode(error) === PLUGIN_CACHE_FACT_INVALIDATED;
-}
 
 const state = resolveGlobalSingleton<{
   current?: PluginCache;
@@ -70,7 +58,6 @@ const instanceCacheOwners = resolveGlobalSingleton(
   () => new WeakMap<PluginInstanceResource, Set<PluginCache>>(),
 );
 
-/** Inventories retain admitted instances until transfer or successful physical disposal. */
 export function retainPluginCacheInstance(
   instance: PluginInstanceResource,
   cache = getPluginCache(),
@@ -83,7 +70,6 @@ export function retainPluginCacheInstance(
   owners.add(cache);
 }
 
-/** A retiring inventory releases its own custody; terminal disposal releases every birth cache. */
 export function releasePluginCacheInstance(
   instance: PluginInstanceResource,
   cache?: PluginCache,
@@ -116,16 +102,20 @@ function getPluginCacheRetainers(cache: PluginCache) {
   return retained;
 }
 
-/** Cache retirement revokes cached publications before waiting for admitted borrowers. */
 export function getPluginCacheRetirementSignal(cache: PluginCache): AbortSignal {
   return getPluginCacheRetainers(cache).controller.signal;
 }
 
-/** Admitted generations keep their exact prepared facts through publication replacement. */
+export function assertPluginCacheCurrent(signal: AbortSignal): void {
+  if (signal.aborted) {
+    throw new PluginInventoryRetiredError();
+  }
+}
+
 export function retainPluginCache(cache: PluginCache): () => void {
   const retained = getPluginCacheRetainers(cache);
   if (cache.retirement || retained.retirement) {
-    throw new Error("Plugin inventory has retired; begin a new plugin operation.");
+    throw new PluginInventoryRetiredError();
   }
   if (retained.references.size === 0) {
     retained.settled = createDeferredCore();
@@ -153,12 +143,14 @@ function createPluginMetadataCache(): PluginCache["metadata"] {
       agentWorkspaceFingerprint: undefined,
       envFingerprint: undefined,
       defaultDiscoveryCompatible: false,
-      compatiblePolicyHashes: undefined,
       compatibleConfigFingerprints: undefined,
-      revision: Symbol("plugin-metadata-snapshot"),
       configIdentities: new WeakSet(),
     },
+    autoEnable: new WeakMap(),
     snapshots: new Map(),
+    derivedIndexes: new WeakMap(),
+    preparedManifests: new WeakMap(),
+    snapshotManifestFacts: new WeakMap(),
     discovery: new Map(),
     sharedDiscovery: new Map(),
     projections: new WeakMap(),
@@ -175,7 +167,6 @@ function createPluginMetadataCache(): PluginCache["metadata"] {
   };
 }
 
-/** Invalidate discovery facts without retiring callbacks owned by this operation. */
 export function invalidatePluginCacheMetadata(cache: PluginCache): void {
   cache.inspectionNativeEsmPolicy = undefined;
   cache.sourceAdmissions?.invalidate();
@@ -198,13 +189,18 @@ export function invalidatePluginCacheMetadata(cache: PluginCache): void {
   cache.dependencyStatus = new WeakMap();
 }
 
-/** Each inventory owns its acquired facts and reusable load results; publication owns activation. */
-export function createPluginCache(options: { kind?: PluginCache["kind"] } = {}): PluginCache {
+export function createPluginCache(
+  options: {
+    kind?: PluginCache["kind"];
+    discoveryPermissionPolicy?: PluginCache["discoveryPermissionPolicy"];
+  } = {},
+): PluginCache {
   return {
     async [Symbol.asyncDispose]() {
       await retirePluginCache(this);
     },
     kind: options.kind ?? "operation",
+    discoveryPermissionPolicy: options.discoveryPermissionPolicy ?? "repair",
     roots: new Map(),
     rootAliases: new Map(),
     sdk: createPluginCacheSdk(),
@@ -226,7 +222,6 @@ export function getProcessPluginCache(): PluginCache {
   return (state.current ??= createPluginCache({ kind: "process" }));
 }
 
-/** Startup publishes its complete owner, including facts acquired before the kernel existed. */
 export function adoptProcessPluginCache(cache: PluginCache): void {
   cache.kind = "process";
   state.current = cache;
@@ -236,7 +231,6 @@ export function getScopedPluginCache(): PluginCache | undefined {
   return getPluginExecutionFrame()?.cacheScope?.cache;
 }
 
-/** An explicit install refreshes its enclosing command's metadata phases. */
 export function getScopedPluginCaches(): PluginCache[] {
   const caches: PluginCache[] = [];
   for (let scope = getPluginExecutionFrame()?.cacheScope; scope; scope = scope.parent) {
@@ -251,6 +245,9 @@ export function getPluginCache(): PluginCache {
 
 export function withPluginCache<T>(cache: PluginCache, run: () => T): T {
   const current = getPluginExecutionFrame();
+  if (current?.cacheScope?.cache === cache) {
+    return run();
+  }
   return runWithPluginExecutionFrame(
     createPluginExecutionFrame(
       { ...current, cacheScope: { cache, parent: current?.cacheScope } },
@@ -260,7 +257,6 @@ export function withPluginCache<T>(cache: PluginCache, run: () => T): T {
   );
 }
 
-/** Coalesce reads; an invalidated in-flight read may finish without repopulating the cache. */
 export async function preparePluginCacheFact<T>(
   owner: PluginCache,
   facts: Map<string, PluginCacheFact<T>>,
@@ -268,21 +264,14 @@ export async function preparePluginCacheFact<T>(
   read: () => Promise<T>,
 ): Promise<{ value: T; assertCurrent: () => void }> {
   const signal = getPluginCacheRetirementSignal(owner);
-  signal.throwIfAborted();
+  assertPluginCacheCurrent(signal);
   let current = facts.get(key);
   if (!current) {
-    const release = retainPluginCache(owner);
-    let reading: Promise<T>;
-    try {
-      reading = read();
-    } catch (error) {
-      release();
-      throw error;
-    }
+    const reading = read();
     const pending: { pending: Promise<{ value: T }> } = {
       pending: reading
         .then((value) => {
-          signal.throwIfAborted();
+          assertPluginCacheCurrent(signal);
           const published = facts.get(key);
           if (published && "value" in published) {
             return published;
@@ -298,15 +287,14 @@ export async function preparePluginCacheFact<T>(
             facts.delete(key);
           }
           throw error;
-        })
-        .finally(release),
+        }),
     };
     facts.set(key, pending);
     current = pending;
   }
   const ready = "pending" in current ? await current.pending : current;
   const assertCurrent = () => {
-    signal.throwIfAborted();
+    assertPluginCacheCurrent(signal);
   };
   assertCurrent();
   return { value: ready.value, assertCurrent };
@@ -320,25 +308,6 @@ export function runOutsidePluginCache<T>(run: () => T): T {
   );
 }
 
-export const MAX_CACHED_PLUGIN_METADATA_SNAPSHOTS = 64;
-
-/** Keep recently used discovery views; active scopes retain their own snapshot references. */
-export function readPluginMetadataSnapshotCache(key: string): PluginMetadataSnapshot | undefined {
-  const snapshot = getPluginCache().metadata.snapshots.get(key);
-  if (snapshot) {
-    cachePluginMetadataSnapshot(key, snapshot);
-  }
-  return snapshot;
-}
-
-export function cachePluginMetadataSnapshot(key: string, snapshot: PluginMetadataSnapshot): void {
-  const snapshots = getPluginCache().metadata.snapshots;
-  snapshots.delete(key);
-  snapshots.set(key, snapshot);
-  pruneMapToMaxSize(snapshots, MAX_CACHED_PLUGIN_METADATA_SNAPSHOTS);
-}
-
-/** Frozen views retain their producer so deferred access fills the same generation. */
 export function bindPluginMetadataSnapshotCache(snapshot: object, cache = getPluginCache()): void {
   state.snapshotOwners.set(snapshot, cache);
 }
@@ -347,12 +316,10 @@ export function getPluginMetadataSnapshotCache(snapshot: object): PluginCache {
   return state.snapshotOwners.get(snapshot) ?? getPluginCache();
 }
 
-/** Only the lifecycle owner retires the process cache; operation scopes remain independent. */
 export function resetPluginCache(): void {
   const previous = state.current;
   state.current = undefined;
   if (previous) {
-    // Public libraries refresh synchronously; managed instances keep their separate retirement.
     for (const source of previous.sources.values()) {
       source.disposeModule?.();
     }
@@ -366,17 +333,14 @@ export function resetPluginCache(): void {
   }
 }
 
-/** Failed loaders retain their real completion under the cache that admitted them. */
 export function retirePluginCacheInstance(
   instance: PluginInstanceResource,
   cache = getPluginCache(),
 ): Promise<void> {
   retainPluginCacheInstance(instance, cache);
-  // A registration caller may receive a self-retirement acknowledgment; this owner must join fully.
   const completion = pluginInstanceInvocation
     .exit(() => instance.dispose())
     .then((result) => {
-      // Failed outcomes stay available to the cache's existing disposal aggregator.
       if (result.errors.length === 0) {
         releasePluginCacheInstance(instance, cache);
       }
@@ -385,7 +349,6 @@ export function retirePluginCacheInstance(
   return completion;
 }
 
-/** Stop new setup calls immediately; the owner awaits in-flight calls and graph cleanup. */
 export function retirePluginCache(
   cache: PluginCache,
   beforeRetire?: () => void,
@@ -398,7 +361,6 @@ export function retirePluginCache(
   const completion = createDeferredCore<PluginHostCleanupResult>();
   retained.retirement = completion.promise;
   const retire = async () => {
-    // Cleanup owns its work after the requesting command has closed.
     if (retained.references.size) {
       await retained.settled.promise;
     }
@@ -409,7 +371,6 @@ export function retirePluginCache(
       await work.drain();
     }
   };
-
   retained.controller.abort();
   materializeErrorStack(retained.controller.signal.reason);
   void runOutsideAsyncWorkScope(retire).then(completion.resolve, completion.reject);
@@ -424,7 +385,6 @@ function beginPluginCacheRetirement(
   if (cache.retirement) {
     return cache.retirement;
   }
-  // Registry retirement can synchronously notify listeners; close admission before those callbacks.
   const retirement = createDeferredCore<PluginHostCleanupResult>();
   cache.retirement = retirement.promise;
   const cleanup = async () => {
@@ -434,7 +394,6 @@ function beginPluginCacheRetirement(
     for (const resource of resources) {
       resource.quiesce();
     }
-    // Registry teardown owns host hooks before instance disposal; then join remaining cleanup.
     const [registry] = await Promise.allSettled([registries]);
     const outcomes = await Promise.allSettled(
       [...resources].map(async (resource) => ({
@@ -452,7 +411,6 @@ function beginPluginCacheRetirement(
           : [],
       );
       if (pending.length > 0) {
-        // A bounded retirement report does not release files still used by timed-out calls.
         void Promise.allSettled(pending)
           .then(() => nativeAdmissions.dispose())
           .catch((error: unknown) =>
@@ -488,7 +446,6 @@ function beginPluginCacheRetirement(
   return retirement.promise;
 }
 
-/** Consume retirements initiated by synchronous config/setup cache invalidation. */
 export async function waitForPluginCacheRetirement(
   includeBorrowed = false,
 ): Promise<PluginHostCleanupResult> {
@@ -502,7 +459,6 @@ export async function waitForPluginCacheRetirement(
 
 export function getPluginCacheRoot(rootDir: string): PluginRootCacheRecord {
   const cache = getPluginCache();
-  // Alias binding can replace the canonical record while older lexical records remain.
   const cached = cache.roots.get(cache.rootAliases.get(rootDir) ?? rootDir);
   if (cached) {
     return cached;
@@ -516,7 +472,6 @@ export function getPluginCacheRoot(rootDir: string): PluginRootCacheRecord {
       files: new Map(),
       checkedEntries: new Map(),
       paths: new Map(),
-      artifactLoadsInProgress: new Set(),
       artifacts: new Map(),
       runtimeArtifacts: new Map(),
       entryBoundaries: new Map(),
@@ -535,16 +490,17 @@ function mergeRootFacts<T>(target: Map<string, T>, source: Map<string, T>): void
   }
 }
 
-/** Bind aliases only after a checked file establishes their shared package boundary. */
 export function bindPluginCacheRoot(rootDir: string, canonicalRoot: string): PluginRootCacheRecord {
+  const root = getPluginCacheRoot(rootDir);
+  if (root.rootDir === canonicalRoot) {
+    return root;
+  }
   const cache = getPluginCache();
   const lexical = path.resolve(rootDir);
   const canonical = path.resolve(canonicalRoot);
-  const root = getPluginCacheRoot(lexical);
   root.rootDir = canonical;
   const existing = cache.roots.get(canonical);
   if (existing && existing !== root) {
-    // Preserve the first checked facts while sharing maps with retained root references.
     mergeRootFacts(root.files, existing.files);
     mergeRootFacts(root.checkedEntries, existing.checkedEntries);
     mergeRootFacts(root.paths, existing.paths);
@@ -554,9 +510,6 @@ export function bindPluginCacheRoot(rootDir: string, canonicalRoot: string): Plu
     mergeRootFacts(root.entryPaths, existing.entryPaths);
     root.directory ??= existing.directory;
     root.publicSurfaceBoundary ??= existing.publicSurfaceBoundary;
-    for (const artifact of existing.artifactLoadsInProgress) {
-      root.artifactLoadsInProgress.add(artifact);
-    }
     Object.assign(existing, root);
   }
   cache.roots.set(canonical, root);

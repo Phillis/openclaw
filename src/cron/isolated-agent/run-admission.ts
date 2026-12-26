@@ -2,6 +2,16 @@ import { AgentHarnessPreflightError } from "../../agents/harness/errors.js";
 import { resolvePreparedSandboxRuntimeStatus } from "../../agents/sandbox/runtime-status.js";
 import type { CronRuntimeAuthority } from "../runtime-authority.js";
 
+export function resolveCliChildAbortSignal(
+  runSignal: AbortSignal | undefined,
+  parentSignal: AbortSignal | undefined,
+): AbortSignal | undefined {
+  if (!parentSignal) {
+    return runSignal;
+  }
+  return runSignal ? AbortSignal.any([runSignal, parentSignal]) : parentSignal;
+}
+
 export function assertCronRuntimeAuthorityCandidate(params: {
   authority?: CronRuntimeAuthority;
   candidateRuntime: string;
@@ -19,27 +29,33 @@ export function assertCronRuntimeAuthorityCandidate(params: {
 }
 
 export type CronSandboxPlacement = {
-  sessionSandboxRequired?: boolean;
+  sessionSandboxRequired?: boolean | undefined;
   sessionSandboxed: boolean;
 };
 
 export function resolveCronSandboxPlacement(
-  params: Parameters<typeof resolvePreparedSandboxRuntimeStatus>[0],
+  params: Parameters<typeof resolvePreparedSandboxRuntimeStatus>[0] & {
+    inheritedSandbox?: "required";
+  },
 ): CronSandboxPlacement {
-  const status = resolvePreparedSandboxRuntimeStatus(params);
+  const { inheritedSandbox, ...statusParams } = params;
+  const status = resolvePreparedSandboxRuntimeStatus(statusParams);
   return {
-    sessionSandboxRequired: status.sandboxRequired,
+    sessionSandboxRequired: status.sandboxRequired || inheritedSandbox === "required",
     sessionSandboxed: status.sandboxed,
   };
 }
 
 export function assertCronCandidateSandboxPlacement(params: {
-  sessionSandboxRequired?: boolean;
+  sessionSandboxRequired?: boolean | undefined;
   sessionSandboxed: boolean;
   cliExecution: boolean;
   executionProvider: string;
 }): void {
-  if (!params.cliExecution || (!params.sessionSandboxed && !params.sessionSandboxRequired)) {
+  if (!params.cliExecution) {
+    return;
+  }
+  if (!params.sessionSandboxed && !params.sessionSandboxRequired) {
     return;
   }
   throw new AgentHarnessPreflightError(

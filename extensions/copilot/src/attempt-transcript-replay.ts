@@ -6,9 +6,8 @@ export type AttemptTranscriptMessage =
   | NonNullable<TranscriptRecorder["message"]>
   | Extract<AgentMessage, { role: "assistant" | "toolResult" }>;
 
-export function readIdempotencyKey(message: AgentMessage): string | undefined {
-  // SAFETY: Reads an optional transcript field as unknown and validates it before use.
-  const key = (message as { idempotencyKey?: unknown }).idempotencyKey;
+export function readIdempotencyKey(message: object): string | undefined {
+  const key = "idempotencyKey" in message ? message.idempotencyKey : undefined;
   return typeof key === "string" && key ? key : undefined;
 }
 
@@ -36,8 +35,6 @@ export function isCompatibleSingletonRewrite(
   original: AttemptTranscriptMessage,
   prepared: AttemptTranscriptMessage,
 ): boolean {
-  // Hooks may redact content, but role and tool topology are journal-owned;
-  // accepting either rewrite would make the canonical replay structurally false.
   return (
     original.role === prepared.role &&
     (original.role !== "assistant" ||
@@ -99,20 +96,17 @@ export function isSameUserTurn(
   }
   const candidateKey = candidate.idempotencyKey;
   const currentKey = current.idempotencyKey;
-  if (typeof candidateKey === "string" || typeof currentKey === "string") {
-    if (typeof candidateKey === "string" && typeof currentKey === "string") {
+  if (candidateKey !== undefined || currentKey !== undefined) {
+    if (candidateKey !== undefined && currentKey !== undefined) {
       return candidateKey === currentKey;
     }
     if (
-      typeof candidateKey !== "string" ||
-      typeof currentKey === "string" ||
+      candidateKey === undefined ||
       (!candidateKey.startsWith("copilot:") && candidateKey !== currentRunUserKey)
     ) {
       return false;
     }
   }
-  // The embedded-runner boundary identifies the active user as the last user
-  // and stamps it with this recorder timestamp; historical turns are ineligible.
   return (
     candidate.timestamp === current.timestamp &&
     userText(candidate.content) === userText(current.content)

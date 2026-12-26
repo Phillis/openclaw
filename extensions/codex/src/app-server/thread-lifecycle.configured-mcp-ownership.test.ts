@@ -198,7 +198,7 @@ describe("startOrResumeThread — configured MCP ownership", () => {
     expect(sibling).toBeDefined();
     expect(releaseSibling).not.toHaveBeenCalled();
     await sibling?.release("thread-sibling");
-    expect(releaseSibling).toHaveBeenCalledWith("thread-sibling");
+    expect(releaseSibling).toHaveBeenCalledWith("thread-sibling", undefined, undefined);
   });
 
   it("does not report a cancelled predecessor wait as pre-write after its successor starts", async () => {
@@ -231,7 +231,6 @@ describe("startOrResumeThread — configured MCP ownership", () => {
     });
     ensureCodexAppServerClientRuntime(oldClient, { agentDir: workspaceDir });
     const exitWaitStarted = createDeferred<void>();
-    // Another lease keeps the retired owner's native writer alive.
     const ownerExit = createDeferred<void>();
     sharedClientMocks.retainByInstanceId = (clientId) =>
       clientId === "client-old"
@@ -267,7 +266,6 @@ describe("startOrResumeThread — configured MCP ownership", () => {
     stop.abort(reason);
 
     await expect(run).rejects.toBe(reason);
-    // The successor thread already subscribed this client; its caller must still retire it.
     expect(onPrewriteHandoffCancelled).not.toHaveBeenCalled();
     await expect(readCodexAppServerBinding(sessionFile)).resolves.toMatchObject({
       threadId: "thread-scheduled",

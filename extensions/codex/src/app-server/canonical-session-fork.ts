@@ -37,7 +37,6 @@ type Boundary = Extract<CodexUpstreamForkBoundaryResult, { ok: true }> & {
   canonical: NonNullable<Extract<CodexUpstreamForkBoundaryResult, { ok: true }>["canonical"]>;
 };
 
-/** Resolves once the connection closes the thread or exits; both drop its writer lock. */
 function waitForCodexForkUnload(client: CodexAppServerClient, threadId: string): Promise<boolean> {
   return new Promise((resolve) => {
     const finish = (unloaded: boolean) => {
@@ -63,7 +62,6 @@ function waitForCodexForkUnload(client: CodexAppServerClient, threadId: string):
   });
 }
 
-/** Native history stays native; only the verified local display prefix is copied. */
 export async function forkCanonicalCodexSession(params: {
   fork: Parameters<NonNullable<AgentHarnessV2["sessionForkV2"]>["fork"]>[0];
   resolved: Boundary;
@@ -95,7 +93,7 @@ export async function forkCanonicalCodexSession(params: {
     }
     let freshThreadId: string | undefined;
     let ownership: CodexAppServerLiveThreadOwnership | undefined;
-    let ownershipTransferred = false;
+    let subscriptionReleased = false;
     let policyWriteUncertain = false;
     const result = await params.runtime.agent.session
       .createSessionEntry({
@@ -119,8 +117,6 @@ export async function forkCanonicalCodexSession(params: {
               config,
             }),
             assertCleanupAllowed: () => {
-              // Unsubscribe/archive ACK cannot prove an in-flight injection stopped.
-              // Keep the host's existing non-ready cleanup outcome for inspection.
               if (policyWriteUncertain) {
                 throw new Error(
                   "Fresh Codex policy delivery is uncertain; cleanup could not be verified. Inspect the retained thread before retrying.",
@@ -134,7 +130,7 @@ export async function forkCanonicalCodexSession(params: {
               const threadId = freshThreadId;
               await withCodexAppServerThreadMutation(threadId, async () => {
                 assertCurrent();
-                if (!ownershipTransferred) {
+                if (!subscriptionReleased) {
                   if (!ownership) {
                     throw new Error(
                       "The fresh Codex fork has no verified subscription owner; inspect it before retrying.",
@@ -155,8 +151,7 @@ export async function forkCanonicalCodexSession(params: {
                     { cause },
                   );
                 }
-                // Archive completed; its later notification owns local claim removal.
-                ownershipTransferred = true;
+                subscriptionReleased = true;
                 assertCurrent();
               });
             },
@@ -164,7 +159,7 @@ export async function forkCanonicalCodexSession(params: {
           const assertCurrent = () => {
             fork.assertCurrent();
             initialization.assertCurrent();
-            if (ownership && !ownershipTransferred) {
+            if (ownership && !subscriptionReleased) {
               ownership.assertCurrent();
             }
           };
@@ -197,16 +192,11 @@ export async function forkCanonicalCodexSession(params: {
             dynamicTools: sourceCatalog,
           });
           assertCurrent();
-          if (!isDeepStrictEqual(bindingStore.read(sourceIdentity), sourceBinding)) {
-            throw new Error("Codex source binding changed during preparation");
-          }
-          assertCurrent();
           let raw: unknown;
           try {
             raw = await control.forkThread(
               {
                 ...prepared.request,
-                // Lets readiness unload the child so its turn connection can take the writer.
                 config: { ...prepared.request.config, thread_unload_delay_secs: 0 },
                 threadId: sourceBinding.threadId,
                 beforeTurnId: resolved.boundary.beforeTurnId,
@@ -218,7 +208,6 @@ export async function forkCanonicalCodexSession(params: {
               assertCurrent,
             );
           } catch (error) {
-            // Rejected ownership never entered the wire; an unknown native outcome must retire it.
             if (!(error instanceof CodexAppServerScopedRequestRejectedError)) {
               control.retireConnection?.();
             }
@@ -247,7 +236,6 @@ export async function forkCanonicalCodexSession(params: {
             throw new Error("Codex fork subscription ownership could not be acquired");
           }
           assertCurrent();
-          // The initial selection and the child's current live settings must both match.
           if (
             response.model !== model ||
             response.thread.model !== model ||
@@ -345,36 +333,25 @@ export async function forkCanonicalCodexSession(params: {
             historyCoveredThrough: new Date().toISOString(),
           });
           assertCurrent();
-          // Codex holds one writer lock per home while a thread is loaded, and the child's
-          // turns run on the supervision turn connection, another process. Release this
-          // catalog connection's writer before readiness; the fork's zero unload delay makes
-          // unsubscribe close it. A missed close stays visible as the child's resume error.
           const unloaded = waitForCodexForkUnload(context.client, freshThreadId);
-          // The close notification may invalidate the released claim before its ACK settles.
           await ownership.release(freshThreadId, () => {
             fork.assertCurrent();
             initialization.assertCurrent();
           });
-          ownershipTransferred = true;
+          subscriptionReleased = true;
           if (!(await unloaded)) {
             embeddedAgentLog.warn("codex canonical fork did not unload before readiness", {
               threadId: freshThreadId,
             });
           }
           initialization.assertCurrent();
-          if (!isDeepStrictEqual(bindingStore.read(sourceIdentity), sourceBinding)) {
-            throw new Error("Codex source binding changed before fork readiness");
-          }
-          initialization.assertCurrent();
           return { pluginExtensions: created.entry.pluginExtensions };
         },
       })
       .finally(() => {
-        // Host rollback may lose archive authority. Retire the captured subscription separately;
-        // archive notifications already clear ordinary cleanup, and sibling leases still drain.
         if (
           freshThreadId &&
-          !ownershipTransferred &&
+          !subscriptionReleased &&
           hasCodexAppServerLiveThread(context.client, freshThreadId)
         ) {
           control.retireConnection?.();

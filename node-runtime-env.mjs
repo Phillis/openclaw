@@ -1,8 +1,33 @@
 import path from "node:path";
 
+const nativeInspectorLoggingAtStartup = Symbol.for("openclaw.nativeInspectorLoggingAtStartup");
+
+function enablesNativeInspectorLogging(value) {
+  return Boolean(
+    value &&
+    value
+      .replace(/,$/, "")
+      .split(",")
+      .some((category) => "inspector_server".includes(category.toLowerCase())),
+  );
+}
+
+if (!Object.hasOwn(globalThis, nativeInspectorLoggingAtStartup)) {
+  Object.defineProperty(globalThis, nativeInspectorLoggingAtStartup, {
+    value: enablesNativeInspectorLogging(process.env.NODE_DEBUG_NATIVE),
+  });
+}
+
+export function hasNodeInspectorLoggingConflict() {
+  return (
+    globalThis[nativeInspectorLoggingAtStartup] === true ||
+    enablesNativeInspectorLogging(process.env.NODE_DEBUG_NATIVE)
+  );
+}
+
 // Matches Node's NODE_OPTIONS grammar: literal-space delimiters, double quotes,
 // and backslash escapes only inside quotes.
-function parseNodeOptionsEnvVar(value) {
+export function parseNodeOptionsEnvVar(value) {
   const tokens = [];
   let token = "";
   let inQuotes = false;
@@ -26,6 +51,7 @@ function parseNodeOptionsEnvVar(value) {
       inQuotes = !inQuotes;
       continue;
     }
+
     token += char;
   }
 
@@ -38,13 +64,13 @@ function parseNodeOptionsEnvVar(value) {
   return tokens;
 }
 
+/** Preloads can install module hooks and start an independent compiler/reaper. */
 function isNodeStartupHook(arg) {
   return /^(?:--(?:import|require|(?:experimental-)?loader)(?:=|$)|-r)/u.test(
     arg.replaceAll("_", "-"),
   );
 }
 
-/** Preloads can install module hooks and start an independent compiler/reaper. */
 export function hasNodeStartupHooks(execArgv, nodeOptions) {
   const envArgs = parseNodeOptionsEnvVar(nodeOptions);
   return envArgs === null || [...execArgv, ...envArgs].some(isNodeStartupHook);
@@ -81,14 +107,20 @@ export function nodeRuntimePathEntries(value) {
     .filter(Boolean);
 }
 
+export function resolveSystemdUserUnitDir(home, configHome) {
+  const root =
+    configHome && path.posix.isAbsolute(configHome) ? configHome : path.posix.join(home, ".config");
+  return path.posix.join(root, "systemd", "user");
+}
+
 /** Keep lifecycle children on the explicitly selected runtime without changing npm config. */
 export function withNodeRuntimePath(env, nodePath, platform = process.platform) {
   const paths = platform === "win32" ? path.win32 : path.posix;
-  const keys = Object.keys(env).filter((key) =>
-    platform === "win32" ? key.toUpperCase() === "PATH" : key === "PATH",
-  );
-  // Select the same first lexical alias without requiring newer Array methods.
-  const key = keys.length ? keys.reduce((first, entry) => (entry < first ? entry : first)) : "PATH";
+  const keys = Object.keys(env)
+    // oxlint-disable-next-line unicorn/no-array-sort -- Sort fresh keys before Node admission.
+    .sort()
+    .filter((key) => (platform === "win32" ? key.toUpperCase() === "PATH" : key === "PATH"));
+  const key = keys[0] ?? "PATH";
   const directory = paths.dirname(nodePath);
   const entries = (env[key] ? env[key].split(paths.delimiter) : []).filter(
     (entry) => entry !== directory,

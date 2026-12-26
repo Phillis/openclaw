@@ -33,6 +33,7 @@ class XAdminError extends Error {
   constructor(
     readonly code: "FORBIDDEN" | "INVALID_REQUEST",
     message: string,
+    readonly details?: { xHandleRequired: true },
   ) {
     super(message);
   }
@@ -52,7 +53,6 @@ function assertAdmin(request: Request) {
   request.sessionMutationCommitGuard?.();
 }
 
-// Requests carry normalized ids; named account keys may keep their authored case.
 function hasXAccount(cfg: OpenClawConfig, accountId: string) {
   return (
     listXAccountIds(cfg).includes(accountId) || resolveXAccountKey(cfg, accountId) !== undefined
@@ -75,10 +75,10 @@ export function registerXAllowlistMethods(
   api: Pick<OpenClawPluginApi, "registerGatewayMethod" | "logger"> & {
     runtime: {
       state: Pick<OpenClawPluginApi["runtime"]["state"], "openKeyedStore" | "resolveStateDir">;
+      logging: Pick<OpenClawPluginApi["runtime"]["logging"], "getChildLogger">;
     };
   },
 ) {
-  // Open on first use: plugin discovery and registration must not open state databases.
   let allowlist: ReturnType<typeof openXAllowlist> | undefined;
   const getAllowlist = () => (allowlist ??= openXAllowlist(api.runtime));
   const accountFor = (request: Request, cfg = request.context.getRuntimeConfig()) => {
@@ -156,12 +156,17 @@ export function registerXAllowlistMethods(
         throw new XAdminError(
           "INVALID_REQUEST",
           "username must be an X handle, with or without @.",
+          { xHandleRequired: true },
         );
       }
       const { cfg, account } = accountFor(request);
       const client = await getXApi(account.accountId, cfg);
       assertAdmin(request);
-      const user = await client.getUserByUsername(username, request.signal);
+      const user = await client.getUserByUsername(
+        username,
+        request.signal,
+        () => () => assertAdmin(request),
+      );
       assertAdmin(request);
       await getAllowlist().put(
         account.accountId,
@@ -198,9 +203,17 @@ export function registerXAllowlistMethods(
           request.respond(true, await handler(request));
         } catch (error) {
           if (error instanceof XAdminError) {
-            request.respond(false, undefined, { code: error.code, message: error.message });
+            request.respond(false, undefined, {
+              code: error.code,
+              message: error.message,
+              ...(error.details ? { details: error.details } : {}),
+            });
           } else if (error instanceof XBudgetExceededError) {
-            request.respond(false, undefined, { code: "UNAVAILABLE", message: error.message });
+            request.respond(false, undefined, {
+              code: "UNAVAILABLE",
+              message: error.message,
+              details: { xBudgetResumesAt: error.exhaustedUntil },
+            });
           } else {
             api.logger.error(
               `X replies operation failed (${method}): ${error instanceof Error ? error.message : String(error)}`,

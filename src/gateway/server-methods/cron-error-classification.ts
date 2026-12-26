@@ -2,15 +2,6 @@ import { CRON_AGENT_SELECTION_REQUIRED_MESSAGE } from "../../cron/agent-id.js";
 import { CRON_DELIVERY_REPAIR_REQUIRED_MESSAGE } from "../../cron/store/delivery-codec.js";
 import { formatErrorMessage } from "../../infra/errors.js";
 
-export class CronJobConfigRevisionConflictError extends Error {
-  constructor(
-    readonly expectedConfigRevision: string,
-    readonly actualConfigRevision: string,
-  ) {
-    super("cron job definition no longer matches the loaded version");
-  }
-}
-
 export function isCronInvalidRequestError(err: unknown): boolean {
   const message = formatErrorMessage(err);
   return (
@@ -19,11 +10,13 @@ export function isCronInvalidRequestError(err: unknown): boolean {
     message.startsWith("unknown cron job id:") ||
     message.startsWith("cron job already exists:") ||
     message.includes("cron job id must not be blank") ||
+    message.startsWith("cron bind") ||
     message.includes("cron declarationKey") ||
     message.includes("cron displayName") ||
     message.includes("cron announce delivery requires an explicit channel") ||
     message.includes("cron script payload has a syntax error") ||
     message.includes("cron trigger script has a syntax error") ||
+    message.includes("would fail on every run: it") ||
     message.includes("cron script payload must not be empty") ||
     message.includes("cron script payloads cannot be combined") ||
     message.includes("cron script payloads are disabled") ||

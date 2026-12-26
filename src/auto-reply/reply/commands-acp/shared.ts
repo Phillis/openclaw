@@ -217,7 +217,6 @@ export function parseSpawnInput(
   };
 }
 
-/** Removes `--session` options and keeps the rest of the instruction verbatim. */
 export function parseSteerInput(text: string): Result<ParsedSteerInput, string> {
   const matches = Array.from(text.matchAll(/\S+/g));
   const normalizedTokens = matches.map((match) => normalizeAcpOptionToken(match[0]));
@@ -241,7 +240,6 @@ export function parseSteerInput(text: string): Result<ParsedSteerInput, string> 
       sessionToken = normalizeOptionalString(sessionOption.value.value);
       instruction += text.slice(copiedTo, matches[i]?.index);
       i = sessionOption.value.nextIndex;
-      // The option and the whitespace after it go, so removing it leaves one separator.
       copiedTo = matches[i]?.index ?? text.length;
       continue;
     }
@@ -340,7 +338,7 @@ export function formatRuntimeOptionsText(options: AcpSessionRuntimeOptions): str
     options.thinking ? `thinking=${options.thinking}` : null,
     options.cwd ? `cwd=${options.cwd}` : null,
     options.permissionProfile ? `permissionProfile=${options.permissionProfile}` : null,
-    typeof options.timeoutSeconds === "number" ? `timeoutSeconds=${options.timeoutSeconds}` : null,
+    options.timeoutSeconds !== undefined ? `timeoutSeconds=${options.timeoutSeconds}` : null,
     extras ? `extras={${extras}}` : null,
   ].filter(Boolean);
   return parts.join(", ") || "(none)";

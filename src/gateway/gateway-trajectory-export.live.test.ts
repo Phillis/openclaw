@@ -1,14 +1,11 @@
-// Gateway trajectory export live tests verify Codex harness runs emit trajectory artifacts under live settings.
 import { randomBytes, randomUUID } from "node:crypto";
 import fs from "node:fs/promises";
-import os from "node:os";
 import path from "node:path";
 import { describe, expect, it, vi } from "vitest";
 import { GATEWAY_CLIENT_CAPS } from "../../packages/gateway-protocol/src/client-info.js";
 import type { EventFrame } from "../../packages/gateway-protocol/src/index.js";
 import { createOpenClawTestInstance } from "../../test/helpers/openclaw-test-instance.js";
-import { runQaGatewayFixture } from "../../test/helpers/qa-gateway-cleanup.js";
-import { isLiveTestEnabled, useLiveTestRuntimeConfig } from "../agents/live-test-helpers.js";
+import { isLiveTestEnabled } from "../agents/live-test-helpers.js";
 import type { OpenClawConfig } from "../config/config.js";
 import { loadSqliteTrajectoryRuntimeEvents } from "../trajectory/runtime-store.sqlite.js";
 import type { TrajectoryBundleManifest } from "../trajectory/types.js";
@@ -18,7 +15,7 @@ import {
   createBootstrapWorkspace,
   ensurePairedTestGatewayClientIdentity,
 } from "./gateway-cli-backend.live-helpers.js";
-import { loadGatewaySessionEntryReadOnlyInWorker } from "./session-utils-store-worker.js";
+import { loadSessionEntryAsync } from "./session-entry-load.test-support.js";
 import { extractPayloadText } from "./test-helpers.agent-results.js";
 
 const LIVE = isLiveTestEnabled();
@@ -30,7 +27,6 @@ const describeLive = LIVE && CODEX_HARNESS_LIVE ? describe : describe.skip;
 const LIVE_TIMEOUT_MS = 420_000;
 const GATEWAY_CONNECT_TIMEOUT_MS = 60_000;
 const AGENT_REQUEST_TIMEOUT_MS = 180_000;
-// Keep this below LIVE_TIMEOUT_MS so timeout diagnostics win over Vitest's generic cap.
 const TRAJECTORY_EXPORT_INSTRUCTION_TIMEOUT_MS = 120_000;
 const DEFAULT_CODEX_MODEL = "openai/gpt-5.6-luna";
 
@@ -66,16 +62,16 @@ function logLiveStep(step: string, details?: Record<string, unknown>): void {
   console.error(`[gateway-trajectory-live] ${step}${suffix}`);
 }
 
-async function writeLiveGatewayConfig(params: {
-  configPath: string;
+function liveGatewayConfig(params: {
   modelKey: string;
   port: number;
   token: string;
   workspace: string;
-}): Promise<OpenClawConfig> {
-  const cfg: OpenClawConfig = {
+}): OpenClawConfig {
+  return {
     gateway: {
       mode: "local",
+      controlUi: { enabled: false },
       port: params.port,
       auth: { mode: "token", token: params.token },
     },
@@ -92,8 +88,6 @@ async function writeLiveGatewayConfig(params: {
       },
     },
   };
-  await fs.writeFile(params.configPath, `${JSON.stringify(cfg, null, 2)}\n`);
-  return cfg;
 }
 
 async function requestAgentExactReply(params: {
@@ -138,8 +132,6 @@ async function waitForTrajectoryBundle(bundleDir: string): Promise<TrajectoryBun
       const manifest = JSON.parse(
         await fs.readFile(path.join(bundleDir, "manifest.json"), "utf8"),
       ) as TrajectoryBundleManifest;
-      // The exporter writes files sequentially. An early file can exist while
-      // later files are missing or incomplete; the manifest records every byte.
       expect(manifest.contents?.length).toBeGreaterThan(0);
       for (const file of manifest.contents ?? []) {
         expect((await fs.stat(path.join(bundleDir, file.path))).size).toBe(file.bytes);
@@ -401,26 +393,17 @@ async function approveTrajectoryExport(
 describeLive("gateway live trajectory export", () => {
   it(
     "exports a combined runtime and transcript trajectory bundle through the live gateway",
-    async () => {
-      // A child Gateway keeps the Codex plugin and its SDK imports in one production
-      // module graph. A Gateway started inside Vitest loads the built plugin's SDK
-      // imports as a second graph whose runtime config is never prepared.
+    async ({ onTestFinished, signal }) => {
+      const modelKey = process.env.OPENCLAW_LIVE_CODEX_HARNESS_MODEL ?? DEFAULT_CODEX_MODEL;
       const instance = await createOpenClawTestInstance({
         name: "trajectory-export-live",
+        signal,
+        state: { layout: "state-only" },
         env: {
           OPENCLAW_AGENT_RUNTIME: "codex",
-          OPENCLAW_TEST_MINIMAL_GATEWAY: "0",
+          OPENCLAW_TEST_MINIMAL_GATEWAY: undefined,
           OPENCLAW_SKIP_PROVIDERS: undefined,
-          OPENCLAW_BUNDLED_PLUGINS_DIR: undefined,
-          OPENCLAW_TEST_TRUST_BUNDLED_PLUGINS_DIR: undefined,
-          OPENCLAW_SKIP_BROWSER_CONTROL_SERVER: "1",
-          OPENCLAW_SKIP_CANVAS_HOST: "1",
-          OPENCLAW_SKIP_CHANNELS: "1",
-          OPENCLAW_SKIP_CRON: "1",
-          OPENCLAW_SKIP_GMAIL_WATCHER: "1",
           OPENCLAW_TRAJECTORY: "1",
-          // API-key CI lanes intentionally pass OPENAI_API_KEY through to the Codex
-          // app-server harness; stored Codex-auth runs use the staged Codex login.
           OPENAI_API_KEY:
             CODEX_HARNESS_AUTH_MODE === "api-key" ? process.env.OPENAI_API_KEY : undefined,
           OPENAI_BASE_URL:
@@ -428,169 +411,140 @@ describeLive("gateway live trajectory export", () => {
               ? process.env.OPENAI_BASE_URL?.trim() || undefined
               : undefined,
         },
-        startTimeoutMs: GATEWAY_CONNECT_TIMEOUT_MS,
       });
-      let client: GatewayClient | undefined;
-      await runQaGatewayFixture(
-        async () => {
-          if (CODEX_HARNESS_AUTH_MODE !== "api-key") {
-            // The child Gateway has its own HOME; give it the login staged for this test.
-            await fs.mkdir(path.join(instance.homeDir, ".codex"), { recursive: true });
-            await fs.copyFile(
-              path.join(os.homedir(), ".codex", "auth.json"),
-              path.join(instance.homeDir, ".codex", "auth.json"),
-            );
-          }
-          const { workspaceDir } = await createBootstrapWorkspace(instance.homeDir);
-          const modelKey = process.env.OPENCLAW_LIVE_CODEX_HARNESS_MODEL ?? DEFAULT_CODEX_MODEL;
-          const config = await writeLiveGatewayConfig({
-            configPath: instance.configPath,
-            modelKey,
-            port: instance.port,
-            token: instance.gatewayToken,
-            workspace: workspaceDir,
-          });
-          logLiveStep("config-written", { modelKey, port: instance.port, workspaceDir });
-          instance.state.applyEnv();
-          // Fixture reads in this process use the config the child Gateway loads.
-          using _ = useLiveTestRuntimeConfig(config);
-          const deviceIdentity = await ensurePairedTestGatewayClientIdentity({
-            displayName: "trajectory-live",
-          });
-          await instance.startGateway();
-          logLiveStep("gateway-started", { port: instance.port });
-          const gatewayEvents: EventFrame[] = [];
-          client = await connectTestGatewayClient({
-            url: instance.url,
-            token: instance.gatewayToken,
-            deviceIdentity,
-            timeoutMs: GATEWAY_CONNECT_TIMEOUT_MS,
-            requestTimeoutMs: 60_000,
-            tickWatchTimeoutMs: AGENT_REQUEST_TIMEOUT_MS + 120_000,
-            clientDisplayName: "trajectory-live",
-            caps: [GATEWAY_CLIENT_CAPS.EXEC_APPROVALS],
-            onEvent: (event) => {
-              gatewayEvents.push(event);
-            },
-          });
-          logLiveStep("client-connected");
-          await exportSessionTrajectory({ client, config, gatewayEvents, workspaceDir });
+      onTestFinished(instance.cleanup);
+      instance.state.applyEnv();
+      const { workspaceDir } = await createBootstrapWorkspace(instance.state.root);
+      const config = liveGatewayConfig({
+        modelKey,
+        port: instance.port,
+        token: instance.gatewayToken,
+        workspace: workspaceDir,
+      });
+      await instance.state.writeConfig(config);
+      instance.env.OPENCLAW_TRAJECTORY_DIR = instance.state.path("runtime-traces");
+      const deviceIdentity = await ensurePairedTestGatewayClientIdentity({
+        displayName: "trajectory-live",
+      });
+      await instance.startGateway();
+      logLiveStep("gateway-started", { port: instance.port });
+
+      const gatewayEvents: EventFrame[] = [];
+      const client = await connectTestGatewayClient({
+        url: instance.url,
+        token: instance.gatewayToken,
+        deviceIdentity,
+        timeoutMs: GATEWAY_CONNECT_TIMEOUT_MS,
+        requestTimeoutMs: 60_000,
+        tickWatchTimeoutMs: AGENT_REQUEST_TIMEOUT_MS + 120_000,
+        clientDisplayName: "trajectory-live",
+        caps: [GATEWAY_CLIENT_CAPS.EXEC_APPROVALS],
+        onEvent: (event) => {
+          gatewayEvents.push(event);
         },
-        () => client?.stopAndWait({ timeoutMs: 5_000 }),
-        () => instance.cleanup(),
-      );
+      });
+      logLiveStep("client-connected");
+      onTestFinished(() => client.stopAndWait({ timeoutMs: 5_000 }));
+
+      const sessionKey = "agent:dev:live-trajectory-export";
+      const replyToken = `TRAJECTORY-LIVE-${randomBytes(3).toString("hex").toUpperCase()}`;
+      logLiveStep("agent-turn:start", { sessionKey, replyToken });
+      const firstReply = await requestAgentExactReply({
+        client,
+        sessionKey,
+        expectedToken: replyToken,
+        message: `Reply with exactly ${replyToken} and nothing else.`,
+      });
+      logLiveStep("agent-turn:done", { firstReply });
+      expect(firstReply.trim()).toBe(replyToken);
+
+      const { entry, storePath } = await loadSessionEntryAsync(sessionKey, undefined, config);
+      if (!entry?.sessionId) {
+        throw new Error(`live trajectory session was not persisted: ${sessionKey}`);
+      }
+      const runtimeEvents = await loadSqliteTrajectoryRuntimeEvents({
+        agentId: "dev",
+        sessionId: entry.sessionId,
+        storePath,
+      });
+      logLiveStep("runtime-events", {
+        count: runtimeEvents.length,
+        types: runtimeEvents.map((event) => event.type),
+      });
+      expect(runtimeEvents.length).toBeGreaterThan(0);
+
+      const bundleDir = path.join(workspaceDir, ".openclaw", "trajectory-exports", "bundle");
+      const beforeExport = new Set(await listDirectoryNames(path.dirname(bundleDir)));
+      const exportRunId = `chat-export-${randomUUID()}`;
+      const exportEventStartIndex = gatewayEvents.length;
+      logLiveStep("export:start", { bundleDir, exportRunId });
+      const exportResponse = (await client.request(
+        "chat.send",
+        {
+          sessionKey,
+          message: "/export-trajectory bundle",
+          idempotencyKey: exportRunId,
+        },
+        { timeoutMs: 60_000 },
+      )) as { status?: string; message?: unknown };
+      logLiveStep("export:ack", { status: exportResponse?.status });
+      expect(
+        exportResponse?.status === "accepted" ||
+          exportResponse?.status === "ok" ||
+          exportResponse?.status === "started",
+      ).toBe(true);
+      const exportSignal = await waitForTrajectoryExportSignal({
+        client,
+        events: gatewayEvents,
+        eventStartIndex: exportEventStartIndex,
+        expectedTexts: ["Trajectory exports can include", "through exec approval", "Approve once"],
+        initialTexts:
+          typeof exportResponse?.message === "object"
+            ? [extractVisibleMessageText(exportResponse.message) ?? ""]
+            : [],
+        runId: exportRunId,
+        sessionKey,
+        timeoutMs: TRAJECTORY_EXPORT_INSTRUCTION_TIMEOUT_MS,
+      });
+      expect(exportSignal.instructionText).toContain("Trajectory exports can include");
+      expect(exportSignal.instructionText).toContain("through exec approval");
+      expect(exportSignal.instructionText).toContain("Approve once");
+      const approvalId = exportSignal.approvalId ?? (await approveTrajectoryExport(client));
+      logLiveStep("export:approved", { approvalId });
+      const manifest = await waitForTrajectoryBundle(bundleDir);
+      logLiveStep("export:done", { approvalId, finalText: exportSignal.instructionText });
+      const bundleNames = await listDirectoryNames(bundleDir);
+      for (const expectedName of [
+        "artifacts.json",
+        "events.jsonl",
+        "manifest.json",
+        "prompts.json",
+        "session-branch.json",
+        "tools.json",
+      ]) {
+        expect(bundleNames).toContain(expectedName);
+      }
+      expect(beforeExport.has("bundle")).toBe(false);
+
+      for (const supplementalFile of manifest.supplementalFiles ?? []) {
+        expect(bundleNames).toContain(supplementalFile);
+      }
+      expect(manifest.eventCount).toBeGreaterThan(0);
+      expect(manifest.runtimeEventCount).toBeGreaterThan(0);
+      expect(manifest.transcriptEventCount).toBeGreaterThan(0);
+
+      const exportedEvents = (await fs.readFile(path.join(bundleDir, "events.jsonl"), "utf8"))
+        .trim()
+        .split(/\r?\n/u)
+        .map((line) => JSON.parse(line) as { type?: string });
+      const eventTypes = new Set(exportedEvents.map((event) => event.type));
+      expect(eventTypes.has("context.compiled")).toBe(true);
+      expect(eventTypes.has("prompt.submitted")).toBe(true);
+      expect(eventTypes.has("model.completed")).toBe(true);
+      expect(eventTypes.has("session.ended")).toBe(true);
+      expect(eventTypes.has("user.message")).toBe(true);
+      expect(eventTypes.has("assistant.message")).toBe(true);
     },
     LIVE_TIMEOUT_MS,
   );
 });
-
-async function exportSessionTrajectory(params: {
-  client: GatewayClient;
-  config: OpenClawConfig;
-  gatewayEvents: EventFrame[];
-  workspaceDir: string;
-}): Promise<void> {
-  const { client, config, gatewayEvents, workspaceDir } = params;
-  const sessionKey = "agent:dev:live-trajectory-export";
-  const replyToken = `TRAJECTORY-LIVE-${randomBytes(3).toString("hex").toUpperCase()}`;
-  logLiveStep("agent-turn:start", { sessionKey, replyToken });
-  const firstReply = await requestAgentExactReply({
-    client,
-    sessionKey,
-    expectedToken: replyToken,
-    message: `Reply with exactly ${replyToken} and nothing else.`,
-  });
-  logLiveStep("agent-turn:done", { firstReply });
-  expect(firstReply.trim()).toBe(replyToken);
-  const { entry, storePath } = await loadGatewaySessionEntryReadOnlyInWorker({
-    cfg: config,
-    key: sessionKey,
-    // The child Gateway's writes cannot invalidate this process's retained exact-row facts.
-    exactRead: false,
-  });
-  if (!entry?.sessionId) {
-    throw new Error(`live trajectory session was not persisted: ${sessionKey}`);
-  }
-  const runtimeEvents = await loadSqliteTrajectoryRuntimeEvents({
-    agentId: "dev",
-    sessionId: entry.sessionId,
-    storePath,
-  });
-  logLiveStep("runtime-events", {
-    count: runtimeEvents.length,
-    types: runtimeEvents.map((event) => event.type),
-  });
-  expect(runtimeEvents.length).toBeGreaterThan(0);
-
-  const bundleDir = path.join(workspaceDir, ".openclaw", "trajectory-exports", "bundle");
-  const beforeExport = new Set(await listDirectoryNames(path.dirname(bundleDir)));
-  const exportRunId = `chat-export-${randomUUID()}`;
-  const exportEventStartIndex = gatewayEvents.length;
-  logLiveStep("export:start", { bundleDir, exportRunId });
-  const exportResponse = (await client.request(
-    "chat.send",
-    {
-      sessionKey,
-      message: "/export-trajectory bundle",
-      idempotencyKey: exportRunId,
-    },
-    { timeoutMs: 60_000 },
-  )) as { status?: string; message?: unknown };
-  logLiveStep("export:ack", { status: exportResponse?.status });
-  expect(
-    exportResponse?.status === "accepted" ||
-      exportResponse?.status === "ok" ||
-      exportResponse?.status === "started",
-  ).toBe(true);
-  const exportSignal = await waitForTrajectoryExportSignal({
-    client,
-    events: gatewayEvents,
-    eventStartIndex: exportEventStartIndex,
-    expectedTexts: ["Trajectory exports can include", "through exec approval", "Approve once"],
-    initialTexts:
-      typeof exportResponse?.message === "object"
-        ? [extractVisibleMessageText(exportResponse.message) ?? ""]
-        : [],
-    runId: exportRunId,
-    sessionKey,
-    timeoutMs: TRAJECTORY_EXPORT_INSTRUCTION_TIMEOUT_MS,
-  });
-  expect(exportSignal.instructionText).toContain("Trajectory exports can include");
-  expect(exportSignal.instructionText).toContain("through exec approval");
-  expect(exportSignal.instructionText).toContain("Approve once");
-  const approvalId = exportSignal.approvalId ?? (await approveTrajectoryExport(client));
-  logLiveStep("export:approved", { approvalId });
-  const manifest = await waitForTrajectoryBundle(bundleDir);
-  logLiveStep("export:done", { approvalId, finalText: exportSignal.instructionText });
-  const bundleNames = await listDirectoryNames(bundleDir);
-  for (const expectedName of [
-    "artifacts.json",
-    "events.jsonl",
-    "manifest.json",
-    "prompts.json",
-    "session-branch.json",
-    "tools.json",
-  ]) {
-    expect(bundleNames).toContain(expectedName);
-  }
-  expect(beforeExport.has("bundle")).toBe(false);
-
-  for (const supplementalFile of manifest.supplementalFiles ?? []) {
-    expect(bundleNames).toContain(supplementalFile);
-  }
-  expect(manifest.eventCount).toBeGreaterThan(0);
-  expect(manifest.runtimeEventCount).toBeGreaterThan(0);
-  expect(manifest.transcriptEventCount).toBeGreaterThan(0);
-
-  const exportedEvents = (await fs.readFile(path.join(bundleDir, "events.jsonl"), "utf8"))
-    .trim()
-    .split(/\r?\n/u)
-    .map((line) => JSON.parse(line) as { type?: string });
-  const eventTypes = new Set(exportedEvents.map((event) => event.type));
-  expect(eventTypes.has("context.compiled")).toBe(true);
-  expect(eventTypes.has("prompt.submitted")).toBe(true);
-  expect(eventTypes.has("model.completed")).toBe(true);
-  expect(eventTypes.has("session.ended")).toBe(true);
-  expect(eventTypes.has("user.message")).toBe(true);
-  expect(eventTypes.has("assistant.message")).toBe(true);
-}

@@ -1,9 +1,7 @@
-/** Shared argument splitter for service command lines rendered by platform adapters. */
 type ArgSplitEscapeMode = "none" | "backslash" | "backslash-quote-only";
 type ArgSplitQuoteChar = '"' | "'";
 type ArgSplitQuoteStart = "anywhere" | "item-start";
 
-/** Splits service command strings while preserving quoted arguments across platform parsers. */
 export function splitArgsPreservingQuotes(
   value: string,
   options?: {
@@ -26,7 +24,6 @@ export function splitArgsPreservingQuotes(
       (escapeMode === "backslash" ||
         (escapeMode === "backslash-quote-only" && value[i + 1] === '"'))
     ) {
-      // POSIX consumes every escape; Windows only consumes inserted quotes, keeping path slashes.
       if (i + 1 < value.length) {
         current = (current ?? "") + value[i + 1];
         i++;

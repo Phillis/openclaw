@@ -20,7 +20,7 @@ import { createSubsystemLogger } from "../logging/subsystem.js";
 // channel-agnostic and does not touch the plugins.
 import { parseAgentSessionKey } from "../routing/session-key.js";
 import { isCronSessionKey, isSubagentSessionKey } from "./session-key-utils.js";
-import { runExclusiveSessionLifecycleMutation } from "./session-lifecycle-admission.js";
+import { runExclusiveSessionStoreWrite } from "../config/sessions/store-writer.js";
 
 /**
  * Rotation settings shape. The config owner is the `session.rotation` object in
@@ -239,14 +239,9 @@ export async function runSessionRotationAdmission(params: {
   if (!isRotationEnabled(params.rotation)) {
     return { baseKey: params.baseKey, targetKey: params.baseKey, rotated: false };
   }
-  return await runExclusiveSessionLifecycleMutation("patch", {
-    targets: [
-      {
-        scope: params.scope.storePath ?? `rotation:${params.baseKey}`,
-        identities: [params.baseKey],
-      },
-    ],
-    run: async () => {
+  return await runExclusiveSessionStoreWrite(
+    params.scope.storePath ?? `rotation:${params.baseKey}`,
+    async () => {
       const current = await resolveCurrentRotationEpoch(params.scope, params.baseKey);
       const currentEntry = loadRotationEntry(params.scope, current.key);
       const baseEntry = loadRotationEntry(params.scope, params.baseKey);
@@ -296,7 +291,8 @@ export async function runSessionRotationAdmission(params: {
         ageHours: trigger.ageHours,
       };
     },
-  });
+    { identities: [params.baseKey] },
+  );
 }
 
 /**

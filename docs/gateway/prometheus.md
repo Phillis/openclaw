@@ -9,9 +9,8 @@ read_when:
 ---
 
 OpenClaw can expose diagnostics metrics through the official
-`diagnostics-prometheus` plugin. It listens to trusted diagnostics plus
-internally tagged, dispatcher-owned diagnostic events (queue, memory, and
-session-recovery signals), and renders a Prometheus text endpoint at:
+`diagnostics-prometheus` plugin. The plugin renders a Prometheus text endpoint
+at:
 
 ```text
 GET /api/diagnostics/prometheus
@@ -31,7 +30,7 @@ For traces, logs, OTLP push, and OpenTelemetry GenAI semantic attributes, see [O
 <Steps>
   <Step title="Install the plugin">
     ```bash
-    openclaw plugins install clawhub:@openclaw/diagnostics-prometheus
+    openclaw plugins install @openclaw/diagnostics-prometheus
     ```
   </Step>
   <Step title="Enable the plugin">
@@ -94,182 +93,113 @@ For traces, logs, OTLP push, and OpenTelemetry GenAI semantic attributes, see [O
 `diagnostics.enabled` defaults to `true`; set it to `false` only in tightly constrained environments. When it is `false` at exporter startup, the plugin still registers the HTTP route, but no diagnostic events or runtime identity are recorded, so the response is empty.
 </Note>
 
-## Metrics exported
+## Key metrics
 
-| Metric                                                    | Type      | Labels                                                                                    |
-| --------------------------------------------------------- | --------- | ----------------------------------------------------------------------------------------- |
-| `openclaw_gateway_build_info`                             | gauge     | `process_instance_id`, optional `build_id`                                                |
-| `openclaw_gateway_http_cancelled_total`                   | counter   | `source` (`client` or `shutdown`)                                                         |
-| `openclaw_gc_duration_seconds`                            | histogram | `kind`, `thread`                                                                          |
-| `openclaw_gateway_rpc_requests_total`                     | counter   | `method`                                                                                  |
-| `openclaw_models_list_requests_total`                     | counter   | `client_kind`, `source`, `view`, `scope`, `refresh`, `prepared_only`                      |
-| `openclaw_gateway_rpc_first_response_seconds`             | histogram | `method`                                                                                  |
-| `openclaw_gateway_rpc_response_bytes`                     | histogram | `method`                                                                                  |
-| `openclaw_gateway_rpc_handler_heap_delta_bytes`           | histogram | `method`                                                                                  |
-| `openclaw_gateway_rpc_handler_heap_delta_exclusive_total` | counter   | `method`                                                                                  |
-| `openclaw_gateway_rpc_handler_seconds`                    | histogram | `method`                                                                                  |
-| `openclaw_gateway_rpc_admission_seconds`                  | histogram | `method`                                                                                  |
-| `openclaw_gateway_rpc_queue_wait_seconds`                 | histogram | `method`                                                                                  |
-| `openclaw_chat_send_phase_seconds`                        | histogram | `phase`, `stage` (`request`, `startup`, `steer`, or `queued`)                             |
-| `openclaw_gateway_rpc_stage_seconds`                      | histogram | `method`, `phase`                                                                         |
-| `openclaw_gateway_rpc_stage_thread_cpu_seconds`           | histogram | `method`, `phase`                                                                         |
-| `openclaw_worktree_preparation_seconds`                   | histogram | `kind`, `template`, `outcome`, `phase`                                                    |
-| `openclaw_gateway_rpc_outcomes_total`                     | counter   | `phase`, `outcome`                                                                        |
-| `openclaw_run_completed_total`                            | counter   | `channel`, `model`, `outcome`, `provider`, `trigger`                                      |
-| `openclaw_run_duration_seconds`                           | histogram | `channel`, `model`, `outcome`, `provider`, `trigger`                                      |
-| `openclaw_secret_egress_requests_total`                   | counter   | `outcome`, `substituted`                                                                  |
-| `openclaw_tool_catalog_total`                             | counter   | `mode`, `source`                                                                          |
-| `openclaw_tool_catalog_tools_total`                       | counter   | `mode`, `source`                                                                          |
-| `openclaw_model_call_total`                               | counter   | `api`, `error_category`, `model`, `observation_unit`, `outcome`, `provider`, `transport`  |
-| `openclaw_model_call_duration_seconds`                    | histogram | `api`, `error_category`, `model`, `observation_unit`, `outcome`, `provider`, `transport`  |
-| `openclaw_model_failover_total`                           | counter   | `from_model`, `from_provider`, `lane`, `reason`, `suspended`, `to_model`, `to_provider`   |
-| `openclaw_model_tokens_total`                             | counter   | `agent`, `channel`, `model`, `provider`, `token_type`                                     |
-| `openclaw_gen_ai_client_token_usage`                      | histogram | `model`, `provider`, `token_type`                                                         |
-| `openclaw_model_cost_usd_total`                           | counter   | `agent`, `channel`, `model`, `provider`                                                   |
-| `openclaw_model_usage_duration_seconds`                   | histogram | `agent`, `channel`, `model`, `provider`                                                   |
-| `openclaw_skill_used_total`                               | counter   | `activation`, `agent`, `skill`, `source`                                                  |
-| `openclaw_tool_execution_total`                           | counter   | `error_category`, `outcome`, `params_kind`, `tool`, `tool_owner`, `tool_source`           |
-| `openclaw_tool_execution_duration_seconds`                | histogram | `error_category`, `outcome`, `params_kind`, `tool`, `tool_owner`, `tool_source`           |
-| `openclaw_tool_execution_blocked_total`                   | counter   | `denied_reason`, `params_kind`, `tool`, `tool_owner`, `tool_source`                       |
-| `openclaw_harness_run_total`                              | counter   | `channel`, `error_category`, `harness`, `model`, `outcome`, `phase`, `plugin`, `provider` |
-| `openclaw_harness_run_duration_seconds`                   | histogram | `channel`, `error_category`, `harness`, `model`, `outcome`, `phase`, `plugin`, `provider` |
-| `openclaw_webhook_received_total`                         | counter   | `channel`, `webhook`                                                                      |
-| `openclaw_webhook_error_total`                            | counter   | `channel`, `webhook`                                                                      |
-| `openclaw_webhook_duration_seconds`                       | histogram | `channel`, `webhook`                                                                      |
-| `openclaw_message_received_total`                         | counter   | `channel`, `source`                                                                       |
-| `openclaw_message_dispatch_started_total`                 | counter   | `channel`, `source`                                                                       |
-| `openclaw_message_dispatch_completed_total`               | counter   | `channel`, `outcome`, `reason`, `source`                                                  |
-| `openclaw_message_dispatch_duration_seconds`              | histogram | `channel`, `outcome`, `reason`, `source`                                                  |
-| `openclaw_message_processed_total`                        | counter   | `channel`, `outcome`, `reason`                                                            |
-| `openclaw_message_processed_duration_seconds`             | histogram | `channel`, `outcome`, `reason`                                                            |
-| `openclaw_message_delivery_started_total`                 | counter   | `channel`, `delivery_kind`                                                                |
-| `openclaw_message_delivery_total`                         | counter   | `channel`, `delivery_kind`, `error_category`, `outcome`                                   |
-| `openclaw_message_delivery_duration_seconds`              | histogram | `channel`, `delivery_kind`, `error_category`, `outcome`                                   |
-| `openclaw_talk_event_total`                               | counter   | `brain`, `event_type`, `mode`, `provider`, `transport`                                    |
-| `openclaw_talk_event_duration_seconds`                    | histogram | `brain`, `event_type`, `mode`, `provider`, `transport`                                    |
-| `openclaw_talk_audio_bytes`                               | histogram | `brain`, `event_type`, `mode`, `provider`, `transport`                                    |
-| `openclaw_queue_lane_size`                                | gauge     | `lane`                                                                                    |
-| `openclaw_queue_lane_wait_seconds`                        | histogram | `lane`                                                                                    |
-| `openclaw_session_state_total`                            | counter   | `reason`, `state`                                                                         |
-| `openclaw_sessions_active`                                | gauge     | `state` (`running`, `queued`)                                                             |
-| `openclaw_gateway_active_work`                            | gauge     | `kind` (`agentRuns`, `chatRuns`, `queuedTurns`)                                           |
-| `openclaw_session_queue_depth`                            | gauge     | `state`                                                                                   |
-| `openclaw_session_turn_created_total`                     | counter   | `agent`, `channel`, `trigger`                                                             |
-| `openclaw_session_stuck_total`                            | counter   | `reason`, `state`                                                                         |
-| `openclaw_session_stuck_age_seconds`                      | histogram | `reason`, `state`                                                                         |
-| `openclaw_session_recovery_total`                         | counter   | `action`, `active_work_kind`, `state`, `status`                                           |
-| `openclaw_session_recovery_age_seconds`                   | histogram | `action`, `active_work_kind`, `state`, `status`                                           |
-| `openclaw_gateway_event_loop_delay_max_seconds`           | histogram | none                                                                                      |
-| `openclaw_gateway_event_loop_observed_seconds_total`      | counter   | none                                                                                      |
-| `openclaw_liveness_warning_total`                         | counter   | `reason`                                                                                  |
-| `openclaw_liveness_sessions`                              | gauge     | `state`                                                                                   |
-| `openclaw_liveness_event_loop_delay_p99_seconds`          | histogram | `reason`                                                                                  |
-| `openclaw_liveness_event_loop_delay_max_seconds`          | histogram | `reason`                                                                                  |
-| `openclaw_liveness_event_loop_utilization_ratio`          | histogram | `reason`                                                                                  |
-| `openclaw_liveness_cpu_core_ratio`                        | histogram | `reason`                                                                                  |
-| `openclaw_payload_large_total`                            | counter   | `action`, `channel`, `plugin`, `reason`, `surface`                                        |
-| `openclaw_payload_large_bytes`                            | histogram | `action`, `channel`, `plugin`, `reason`, `surface`                                        |
-| `openclaw_memory_bytes`                                   | gauge     | `kind`                                                                                    |
-| `openclaw_heap_space_bytes`                               | gauge     | `space`, `stat`                                                                           |
-| `openclaw_worker_count`                                   | gauge     | none (aggregate), `script`                                                                |
-| `openclaw_worker_queue_depth`                             | gauge     | `kind`                                                                                    |
-| `openclaw_worker_queue_wait_seconds`                      | histogram | `kind`, `request_class`                                                                   |
-| `openclaw_worker_request_seconds`                         | histogram | `kind`, `request_class`                                                                   |
-| `openclaw_worker_heap_sampled_count`                      | gauge     | none (aggregate), `script`                                                                |
-| `openclaw_worker_heap_used_bytes`                         | gauge     | `script`                                                                                  |
-| `openclaw_worker_started_total`                           | counter   | `script`                                                                                  |
-| `openclaw_worker_retired_total`                           | counter   | `script`, `reason`                                                                        |
-| `openclaw_worker_messages_total`                          | counter   | `kind`, `direction`                                                                       |
-| `openclaw_worker_message_payload_bytes_total`             | counter   | `kind`, `direction`                                                                       |
-| `openclaw_worker_message_unmeasured_total`                | counter   | `kind`, `direction`                                                                       |
-| `openclaw_child_process_spawn_total`                      | counter   | `family`, `operation`                                                                     |
-| `openclaw_memory_rss_bytes`                               | histogram | none                                                                                      |
-| `openclaw_memory_pressure_total`                          | counter   | `level`, `reason`                                                                         |
-| `openclaw_telemetry_exporter_total`                       | counter   | `exporter`, `reason`, `signal`, `status`                                                  |
-| `openclaw_prometheus_series_dropped_total`                | counter   | none                                                                                      |
-| `openclaw_diagnostic_async_queue_dropped_total`           | counter   | `drop_class`                                                                              |
-| `openclaw_diagnostic_async_queue_length`                  | gauge     | none                                                                                      |
+These are the metrics most dashboards and alerts use. The
+[Prometheus metric catalog](/gateway/prometheus-metrics) lists every core metric
+family, its type, its label-set ceiling, and its description; it is generated
+from the plugin source.
 
-Worker message counters describe posts and receives on Gateway main-thread worker transports,
-with `direction="to_worker"` or `direction="from_worker"`. The fixed `kind` labels
-separate SQLite requests and replies, task inputs and replies, task requests,
-notifications, consumption receipts, admission, authority, resources, lifecycle,
-memory, realtime, and other messages. Totals survive worker retirement and are
-published with memory samples. Posts queued on a worker-bound port count when
-accepted by the port, even if cancellation later prevents handing that port to a
-worker. These counters describe transport work, not confirmed delivery.
+| Metric                                          | Type      | Labels                                                                                   | Use                                                                     |
+| ----------------------------------------------- | --------- | ---------------------------------------------------------------------------------------- | ----------------------------------------------------------------------- |
+| `openclaw_gateway_build_info`                   | gauge     | `process_instance_id`, optional `build_id`                                               | Identify the process and build serving the scrape.                      |
+| `openclaw_run_completed_total`                  | counter   | `channel`, `model`, `outcome`, `provider`, `trigger`                                     | Agent runs completed, by outcome.                                       |
+| `openclaw_run_duration_seconds`                 | histogram | `channel`, `model`, `outcome`, `provider`, `trigger`                                     | Agent run latency.                                                      |
+| `openclaw_model_call_total`                     | counter   | `api`, `error_category`, `model`, `observation_unit`, `outcome`, `provider`, `transport` | Model requests or synthetic agent turns, by outcome.                    |
+| `openclaw_model_call_duration_seconds`          | histogram | same as `openclaw_model_call_total`                                                      | Model request or synthetic turn latency.                                |
+| `openclaw_model_failover_total`                 | counter   | `from_model`, `from_provider`, `lane`, `reason`, `suspended`, `to_model`, `to_provider`  | Model failovers.                                                        |
+| `openclaw_model_tokens_total`                   | counter   | `agent`, `channel`, `model`, `provider`, `token_type`                                    | Reported token usage.                                                   |
+| `openclaw_gen_ai_client_token_usage`            | histogram | `model`, `provider`, `token_type`                                                        | Token usage per call, following the OpenTelemetry GenAI conventions.    |
+| `openclaw_model_cost_usd_total`                 | counter   | `agent`, `channel`, `model`, `provider`                                                  | Estimated model spend in USD.                                           |
+| `openclaw_tool_execution_total`                 | counter   | `error_category`, `outcome`, `params_kind`, `tool`, `tool_owner`, `tool_source`          | Tool executions, by outcome.                                            |
+| `openclaw_tool_execution_duration_seconds`      | histogram | same as `openclaw_tool_execution_total`                                                  | Tool execution latency.                                                 |
+| `openclaw_message_received_total`               | counter   | `channel`, `source`                                                                      | Inbound messages received.                                              |
+| `openclaw_message_delivery_total`               | counter   | `channel`, `delivery_kind`, `error_category`, `outcome`                                  | Outbound message deliveries, by outcome.                                |
+| `openclaw_webhook_error_total`                  | counter   | `channel`, `webhook`                                                                     | Webhook processing errors.                                              |
+| `openclaw_sessions_active`                      | gauge     | `state` (`running`, `queued`)                                                            | Current session load.                                                   |
+| `openclaw_gateway_active_work`                  | gauge     | `kind` (`agentRuns`, `chatRuns`, `queuedTurns`)                                          | Current Gateway work. Categories overlap.                               |
+| `openclaw_queue_lane_wait_seconds`              | histogram | `lane`                                                                                   | Time work waits in a command lane.                                      |
+| `openclaw_gateway_rpc_requests_total`           | counter   | `method`                                                                                 | Authenticated Gateway WebSocket requests.                               |
+| `openclaw_gateway_rpc_first_response_seconds`   | histogram | `method`                                                                                 | Time until the first response frame for a request.                      |
+| `openclaw_gateway_event_loop_delay_max_seconds` | histogram | none                                                                                     | Maximum event-loop delay per Gateway health-monitor window.             |
+| `openclaw_liveness_warning_total`               | counter   | `reason`                                                                                 | Diagnostic liveness warnings.                                           |
+| `openclaw_memory_bytes`                         | gauge     | `kind`                                                                                   | Process and main-isolate memory.                                        |
+| `openclaw_heap_old_generation_after_gc_ratio`   | gauge     | `thread`                                                                                 | Retained V8 heap as a share of its limit. Use for heap-pressure alerts. |
+| `openclaw_session_stuck_total`                  | counter   | `reason`, `state`                                                                        | Stale session bookkeeping with no active work.                          |
+| `openclaw_prometheus_series_dropped_total`      | counter   | none                                                                                     | New series refused because a series budget is full.                     |
+| `openclaw_diagnostic_async_queue_dropped_total` | counter   | `drop_class`                                                                             | Diagnostic observations dropped because the async queue was full.       |
+| `openclaw_control_ui_interaction_seconds`       | histogram | `interaction`, `outcome`                                                                 | Control UI click-to-visible-paint latency from real browsers.           |
 
-Payload bytes use existing encoded buffer sizes or inexpensive owner estimates;
-they exclude transport framing and do not measure structured-clone allocations.
-Commit receipts reuse their already-computed serialized fact sizes. Memory reports
-count numeric heap counters and GC durations; GC kind labels and object envelopes
-are excluded. Authority includes transaction/commit admission and settlement, not
-just authorization checks; arbitrary admission facts can still be unmeasured.
-Object graphs without a known size increase `openclaw_worker_message_unmeasured_total`
-instead of appearing as measured zero-byte messages. Compare byte rankings with
-this coverage counter before drawing conclusions; nested worker-to-worker traffic
-does not cross the main-thread boundary.
+### Sessions and active work
 
-Foreign Worker instances with accessor or read-only methods, or nonextensible
-instances, retain CPU and lifecycle tracking but exclude per-message traffic.
-Instrumentation does not replace those protected methods.
+`openclaw_sessions_active` counts running and queued sessions with the same
+live-run projection as `sessions.list` with `activeOnly: true`. It covers the
+full operator roster, including global and unknown sessions, before pagination.
 
-For model-call metrics, `observation_unit="request"` measures one observable
-provider request. `observation_unit="turn"` measures a synthetic Claude Code
-or Codex CLI agent turn that can contain multiple hidden provider requests.
-Keep those series separate when comparing latency.
+`openclaw_gateway_active_work` reports:
+
+| `kind`        | Meaning                                                                                |
+| ------------- | -------------------------------------------------------------------------------------- |
+| `agentRuns`   | Admitted agent run contexts, including work that is not visible in the session roster. |
+| `chatRuns`    | Registered chat runs that have not been aborted or requested registration cleanup.     |
+| `queuedTurns` | Queued chat turns that have not been aborted.                                          |
+
+Do not sum these categories. Zero does not by itself mean the Gateway can
+suspend. Before the Gateway projection is ready, and after it stops, the series
+are absent.
+
+`openclaw_session_state_total` is a cumulative counter of state observations
+since exporter start, not a current session count. Use `rate()` on it.
+`openclaw_session_queue_depth` is the latest observed queue depth of one
+session, not total queued work.
+
+Queue metrics use a closed `lane` vocabulary: `main`, `system-agent`,
+`system-agent-inference`, `cron`, `cron-nested`, `hook-dispatch`, `background`,
+`restart-recovery`, `subagent`, `active-memory`, `nested`, `session`, `cli`,
+`context-engine-turn-maintenance`, `voice`, `talk`,
+`workboard`, `facetime`, and `unknown`. `openclaw_queue_lane_size` is the last
+observed depth of one lane in a class, not the sum of all lanes.
+
+### Model calls
+
+`observation_unit="request"` measures one provider request.
+`observation_unit="turn"` measures a synthetic Claude Code or Codex CLI agent
+turn that can contain several provider requests. Keep these series separate
+when you compare latency.
+
+`openclaw_model_call_total{observation_unit="request",outcome="error"}` includes
+requests interrupted by Stop, so it is not a provider failure count. Prometheus
+does not expose the failure kind. To count aborts, use the OpenTelemetry
+[`openclaw.model_call.duration_ms` histogram](/gateway/opentelemetry/model-calls-and-metrics#model-usage)
+with `openclaw.failureKind="aborted"`.
+
+### Runtime identity
+
+`openclaw_gateway_build_info` has value `1`. `process_instance_id` is the same
+UUID that `system.info` returns and changes when the process restarts.
+`build_id` matches `hello.server.buildId` and is omitted when it is unknown.
+Use the sample from the same scrape to split counter intervals at process
+changes. Restarting only the exporter resets its counters but keeps the process
+identity.
+
+### Gateway RPC timing
 
 Gateway RPC metrics cover valid authenticated WebSocket requests, including
-subsequent rejections. `first_response` measures receipt through the first frame
-accepted by the sender; unavailable or suppressed sends have no duration sample.
-`handler` measures actual handler invocation through return or throw, and
-`admission` measures receipt through that invocation. `queue_wait` measures only
-operator request start-queue wait, separately from command/session lane metrics.
-They measure elapsed time, not CPU time. Early acknowledgments and responses
-after handler return are distinct from completed agent work. See
-[Gateway RPC timing semantics](/gateway/opentelemetry#gateway-rpc).
+requests that are rejected later. Method labels contain exact core and plugin
+method names, `other` for unregistered requests, or `unknown` for unrecognized
+dedicated worker RPCs.
 
-Receipt begins after the connected client's request frame passes validation.
-These timings exclude CLI startup, local diagnostics, connection/authentication
-setup, and event-loop delay before request dispatch. Histograms record completed
-observations: an unfinished handler has no handler-duration sample yet. Compare
-request counts, completed timings, and event-loop observations when investigating
-a timeout; low handler latency alone does not establish a responsive client path.
+| Histogram                                     | Measures                                                        |
+| --------------------------------------------- | --------------------------------------------------------------- |
+| `openclaw_gateway_rpc_first_response_seconds` | Request receipt until the sender accepts the first frame.       |
+| `openclaw_gateway_rpc_admission_seconds`      | Request receipt until handler invocation.                       |
+| `openclaw_gateway_rpc_handler_seconds`        | Handler invocation until return or throw.                       |
+| `openclaw_gateway_rpc_queue_wait_seconds`     | Operator request start-queue wait only, not command lane waits. |
 
-RPC method labels contain exact core and registered plugin method names, `other`
-for unregistered requests, or `unknown` for unrecognized dedicated worker RPCs.
-Catalog membership is checked at request receipt, so plugin registry replacement
-affects subsequent requests without a separate label cache.
-
-`openclaw_models_list_requests_total` separately attributes catalog reads to the
-handshake's canonical client kind, such as `openclaw-control-ui`, `openclaw-macos`,
-or `gateway-client`. `source="wire"` identifies client request frames;
-`source="internal"` identifies server-dispatched requests with an adapted response,
-including the connection's initial model snapshot. `view` is `default`,
-`configured`, `provider-config`, `all`, or `other` for an invalid value. `scope`
-records parameter presence: `session`, then `auth-profile`, then `agent`, or
-`global` when none is supplied. `refresh` and `prepared_only` record whether the
-corresponding parameter is exactly `true`. Counts include later-rejected requests;
-scope does not describe the authorized result. No agent, session, profile,
-connection, user-agent, or display-name values are exported. Each observed label
-combination uses one sample in the existing shared cap. The method-only request
-counter and timing histograms retain their existing labels.
-
-Outcome totals aggregate by phase and outcome without a
-method dimension. Each method with all four timings, both byte histograms, and the exclusive-sample counter occupies eight aggregate
-samples in the shared 2,048-sample cap. An RPC duration histogram occupies one sample
-but expands into 44 scrape series (41 finite buckets, `+Inf`, sum, and count).
-The four timing histograms therefore use 176 scrape series per method, compared
-with 76 previously. Including request and exclusive-sample counters and both
-byte histograms gives 236 series per fully observed method (23,600 for 100
-methods), plus shared outcome totals. The response-size
-and signed heap-delta histograms expand into 20 and 38 series respectively; see
-[RPC response size and heap changes](/gateway/diagnostics#rpc-response-size-and-heap-changes). Existing samples keep
-updating when the cap fills; unseen RPC or other operational samples are refused
-and increment `openclaw_prometheus_series_dropped_total`. Monitor that counter:
-coverage of every core method can fill the cap, so a zero value matters when
-interpreting totals or latency percentiles. Async diagnostic queue saturation can
-also drop observations, reported by `openclaw_diagnostic_async_queue_dropped_total`.
+These are elapsed times, not CPU time. They exclude CLI startup, connection and
+authentication setup, and event-loop delay before dispatch. An unfinished
+handler has no sample yet: compare request counts, completed timings, and
+event-loop windows when you investigate a timeout.
 
 The four RPC timing histograms use these finite upper bounds, in seconds:
 
@@ -280,46 +210,120 @@ The four RPC timing histograms use these finite upper bounds, in seconds:
 10, 12.5, 15, 20, 25, 30, 60, 120, 300, 600
 ```
 
-Between 10 ms and 30 s, adjacent bounds differ by at most a factor of 4/3.
-Quantiles still interpolate within a bucket; they are estimates, not exact
-observations. For example, a 995 ms p99 in the previous layout could represent
-samples anywhere in the 500–1,000 ms bucket. The new layout splits that interval
-at 600 and 800 ms. Other duration histograms retain their existing layouts.
-The exporter uses classic Prometheus text histograms, not native histograms.
+### Control UI interaction timing
 
-All previous boundaries remain available for threshold alerts. During upgrades,
-keep targets with different bucket layouts separate for `histogram_quantile`,
-or filter to the old common `le` values before aggregation. Wait for a full
-query rate window after every target has upgraded before comparing quantiles
-using the new boundaries; do not mix old and new layouts in recording rules.
+When `diagnostics-prometheus` is enabled with `diagnostics.enabled: true`, the Control UI automatically records click-to-visible-paint latency (from the user input event to the `requestAnimationFrame` after the visible state/DOM update) and sends batches every ~10 seconds over the authenticated Gateway WebSocket via `diagnostics.prometheus.controlUi.interactions`.
 
-### HTTP cancellations
+- **Metric:** `openclaw_control_ui_interaction_seconds{interaction,outcome}` with buckets `0.025, 0.05, 0.1, 0.2, 0.5, 1, 2, 5` seconds.
+- **Labels:** fixed low-cardinality enums only — `interaction` (currently recorded by Control UI: `app_open`, `reconnect`, `switch_session`, `send`, `stop`, `search_palette`, `search_session`, `session_edit`, `settings_open`, `approval_resolve`; the exporter allowlist also reserves `create_session`, `sidebar_update`, and `other`) and `outcome` (`ok`, `error`, `timeout`, `abandoned`). In-flight interactions interrupted when the tab hides or detaches are recorded as `abandoned` with their elapsed time so slow tails are never silently dropped.
+- **Privacy:** batches contain only `{ interaction, outcome, durationMs }`. No message content, session keys, titles, URLs, or user text are sent or retained.
 
-`openclaw_gateway_http_cancelled_total` counts HTTP requests cancelled before
-completion, with `source="client"` for disconnected clients and
-`source="shutdown"` for Gateway shutdown. These expected cancellations do not
-produce unhandled-request error logs. The metric carries no request URLs, file
-paths, or client identifiers and follows the existing diagnostics enablement
-and asynchronous queue limits.
-Normal HTTP cancellations are not retained in the stability event buffer.
+Run, harness-run, model-call, and message-dispatch duration histograms use the
+standard bounds through 600 seconds plus 900, 1800, and 3600 seconds. The
+exporter uses classic Prometheus text histograms, not native histograms. During
+a rolling upgrade, do not pool targets with different bucket layouts in
+`histogram_quantile`.
+
+### Request attribution
+
+`openclaw_gateway_rpc_client_requests_total{method,client_kind}` attributes all
+RPC methods by handshake `client_kind`: `control-ui`, `macos`, `ios` (including
+watchOS), `android`, `cli` (including TUI), `node`, or `other`. This is
+self-identification, never authorization.
+
+The list counters attribute frequent reads. `source="wire"` is a client request
+frame; `source="internal"` is a server-dispatched request, such as a
+connection's initial model snapshot.
+
+| Metric                                        | Labels                                                                                                                                                                                                                 |
+| --------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `openclaw_models_list_requests_total`         | `source`; `view` (`default`, `configured`, `provider-config`, `all`, `other`); `scope` (`session`, `auth-profile`, `agent`, `global`)                                                                                  |
+| `openclaw_sessions_list_requests_total`       | `client_kind`, `source`; `caller_source` (UI caller tag or `unspecified`); `row_mode` (`full`, `compact`, `dashboard`, `sidebar`, `other`); `filter` (`search`, `children`, `owner`, `involving`, `active`, `general`) |
+| `openclaw_sessions_list_response_bytes_total` | Same labels plus `rows_outcome` (`unchanged`, `delta`, `full-no-base`, `full-with-base`, `not-sidebar`)                                                                                                                |
+| `openclaw_chat_history_requests_total`        | `client_kind`, `source`; `shape` (`receipt`, `pending`, `older`, `cursor`, `anchor`, `tail`); `limit_bucket` (`<=20`, `<=80`, `<=200`, `>200`; default 200); `outcome` (`delta`, `reset`, `page`)                      |
+| `openclaw_chat_history_resets_total`          | `shape`; `reason` (`transcript-edit`, `invalid-cursor`, `missing-transcript`, `unsupported`, `too-large`, `history-marker`, `display-refresh`, `pending-error`, `unknown`)                                             |
+| `openclaw_cron_list_requests_total`           | `source`; `scope` (`session`, `agent`, `global`); `compact` (`true`, `false`); `page` (`first`, `append`)                                                                                                              |
+
+`scope` records which parameter is present, not the authorized result. When
+several `scope`, `shape`, or `filter` values apply, the first one in the listed
+order wins. Model, session, and cron list request counters include requests rejected
+later; chat history counters include only successful replies.
+
+### WebSocket events
+
+`openclaw_gateway_ws_events_total{event}` counts outbound event frames once per
+socket, so a broadcast to ten sockets counts ten frames.
+`openclaw_gateway_ws_event_bytes_total{event}` sums encoded JSON frame bytes
+before WebSocket framing or compression, and
+`openclaw_gateway_ws_event_wire_bytes_total{event}` sums payload bytes after
+compression. None of these counters proves client receipt. `event` is a known
+protocol event name or `other`.
+
+`openclaw_gateway_ws_event_frame_bytes{event,le}` is a bucket counter, not a
+histogram family. Its bounds are `256`, `512`, `1024`, `2048`, `4096`, `8192`,
+`16384`, `65536`, and `+Inf` bytes. Use the metric name directly with
+`histogram_quantile`, without a `_bucket` suffix.
+
+Presence counters split traffic by `mode`: `delta`, `reset`, or `legacy`.
+Session event counters use `event` (`sessions.changed` or `session.message`),
+`reason` (the change reason, lifecycle phase, or message role), and `delivery`
+(`subscribed` for exact `sessions.messages.subscribe` subscribers, otherwise
+`roster`).
 
 ### Worktree preparation
 
 `openclaw_worktree_preparation_seconds` records each managed checkout or sandbox
-preparation, including failures. `kind` distinguishes `managed` creation from
-`sandbox` projection and backend readiness. `template` distinguishes `warm`,
-`cold`, `unavailable`, and `reused` existing projections; `outcome` is `returned`
-or `threw`. `phase=total` is the complete elapsed time. Other fixed phases are
-`allocate`, `checkout`, `setup`, `templatePrepare`, `templateApply`, `snapshot`,
-`synchronizeCanonical`, `synchronizeProjection`, `workspaceLayout`, and
-`containerStart`. Only entered phases are recorded. Nested phases are inclusive
-and must not be summed. No paths, session identifiers, or template keys become
-metric labels.
+preparation, including failures:
+
+- `kind`: `managed` or `sandbox`.
+- `template`: `warm`, `cold`, `unavailable`, or `reused`.
+- `outcome`: `returned` or `threw`.
+- `phase`: `total`, or one of `allocate`, `checkout`, `setup`,
+  `templatePrepare`, `templateApply`, `snapshot`, `synchronizeCanonical`,
+  `synchronizeProjection`, `workspaceLayout`, and `containerStart`.
+
+Only entered phases are recorded. Nested phases are inclusive: do not sum them.
+
+### Control UI documents
+
+`openclaw_control_ui_document_duration_seconds` measures the Control UI HTML
+handler. Its only label is `stage`: `auth_grants`, `identity_avatar`,
+`plugin_catalog`, `git_branch`, `preferences`, `render`, or `total`. Preparation
+stages run in parallel: do not add them. `total` starts at handler entry and
+includes asset resolution; neither `render` nor `total` includes queueing before
+the handler or delivery to the browser. HEAD requests record `render` and
+`total`. The JSON bootstrap endpoint and static assets do not contribute samples.
+
+### Session diff stages
+
+`openclaw_diff_stage_seconds` records local `sessions.diff` and `checkout.diff`
+reads below the one-second slow-log threshold, with `method`, `outcome`
+(`cache-hit` or `cache-miss`), and `stage` (`admission`, `checkout-resolve`,
+`cache-validate`, `worker-queue`, `git-wall`, or `encode`). Stages can overlap:
+do not add them to estimate request latency. `openclaw_diff_cache_misses_total`
+explains misses with a fixed `reason`, such as `cold`, `evicted`, `pending`,
+`oversized`, a `no-revision-*` cause, or a `revision-changed-*` component.
+
+### Chat startup stages
+
+`openclaw_gateway_rpc_stage_seconds{method="chat.startup",phase}` records
+completed startup work:
+
+| Phase                | Observation                                                            |
+| -------------------- | ---------------------------------------------------------------------- |
+| `session_entry`      | Exact session row preparation and initial access check                 |
+| `pending_inputs`     | Pending-input page and orphaned-input reconciliation                   |
+| `history_page`       | Transcript page read and display projection                            |
+| `startup_projection` | Command preparation and optional settled model projections             |
+| `projection_final`   | Final session row readiness, access revalidation and response assembly |
+| `session_info`       | Synchronous session snapshot presentation                              |
+
+Phases can overlap. Use the RPC handler duration for the request total.
 
 ### Catalog list stages
 
-The stage histograms currently cover only `sessions.catalog.list`. They use
-six fixed phase labels:
+For `sessions.catalog.list`, `openclaw_gateway_rpc_stage_seconds` uses these
+phases:
 
 | Phase                | Observation                                                                          |
 | -------------------- | ------------------------------------------------------------------------------------ |
@@ -330,406 +334,172 @@ six fixed phase labels:
 | `projection_final`   | Shared projection readiness required after enumeration                               |
 | `delivery`           | Synchronous final projection, visibility filtering and response callback             |
 
-Each entered phase contributes one completed elapsed observation, including when
-that phase throws. Unvisited phases are absent. Metadata-only requests do not
-enter these phases. Provider and projection durations include awaited work and
-scheduling; they are not CPU time or exclusive ownership of shared work.
-
-The thread-CPU histogram records only `planning` and `delivery`. Its intervals
-never cross an await and finish before telemetry emission. They include
-same-thread native work and garbage collection, but exclude worker CPU,
-background materialization and progress publications. They are selected CPU
-intervals, not a complete request CPU total. If a CPU counter read fails, that
-CPU observation is omitted while elapsed timing and the request outcome remain
-available. Compare each metric's own count when computing means.
-
-These trusted, payload-free observations use the existing bounded diagnostic
-queue and exporter endpoint whenever diagnostics and an interested trusted
-consumer are active. They have no slow-log threshold and add no request, session,
-provider or host labels. The six elapsed and two CPU populations consume at most
-eight aggregate samples, or 152 exposed histogram series, under the existing
-2,048-sample cap. Startup-phase emission and its whole-process CPU semantics are
-unchanged.
-
-An OpenTelemetry exporter with traces disabled does not request phase events.
-A configured Prometheus exporter records these observations as metrics without
-requiring OpenTelemetry traces.
-
-### Current sessions and work
-
-Use `openclaw_sessions_active` for current session load. Its two series count
-running and queued sessions using the same live-run projection as
-`sessions.list` with `activeOnly: true`. The count covers the full operator
-roster, including global and unknown sessions, before pagination; archived
-sessions and cron-run history use the list's default exclusions. Compare with an
-unfiltered operator list using `includeGlobal: true` and `includeUnknown: true`,
-not a list restricted to one agent or viewer.
-
-`openclaw_gateway_active_work` exposes three counts from the Gateway's existing
-active-work snapshot:
-
-| `kind`        | Meaning                                                                                |
-| ------------- | -------------------------------------------------------------------------------------- |
-| `agentRuns`   | Admitted agent run contexts, including work that is not visible in the session roster. |
-| `chatRuns`    | Registered chat runs that have not been aborted or requested registration cleanup.     |
-| `queuedTurns` | Queued chat turns that have not been aborted.                                          |
-
-These categories overlap. Do not sum them to obtain a total run or session
-count. They cover session and run activity, not the complete suspension-blocker
-inventory; zero alone does not establish that the Gateway can suspend.
-Both gauges refresh on owner changes while the exporter is active,
-without polling or reading transcripts. They return to zero when the relevant
-work drains. Before the Gateway projection is ready, and after it stops, the
-series are absent rather than reporting an assumed idle state.
-
-`openclaw_session_state_total` is a **cumulative counter of state observations
-since exporter start**, not a current session count or a count of unique
-sessions. Repeated observations of `processing` keep increasing it; completion
-does not decrement it. For example, `processing=60` can coexist with zero live
-sessions. Use `rate(openclaw_session_state_total[5m])` to measure observation
-frequency. `openclaw_session_queue_depth` is likewise only the latest observed
-individual session queue depth per diagnostic state, not total queued work.
-
-```promql
-sum(openclaw_sessions_active)
-openclaw_gateway_active_work{kind="queuedTurns"}
-```
-
-### Runtime identity
-
-`openclaw_gateway_build_info` has value `1` and identifies the process serving
-the scrape. Its `process_instance_id` is the same process-owned UUID returned by
-`system.info`; it changes when the process restarts, including when a PID is
-reused. `build_id` matches the loaded build reported by `hello.server.buildId`
-and is omitted when that provenance is unavailable. Updating files on disk does
-not change the running process's identity.
-
-When diagnostics are enabled, the exporter captures these facts at service startup,
-before recording events.
-The metric uses one aggregate sample under the existing cap. Older hosts without
-the optional runtime-identity capability omit it. The UUID is confined to this
-info metric; it is not added to RPC or other metric labels.
-
-Use the info sample from the same scrape to attribute new measurements and split
-counter intervals at process changes. It is not a health signal, a request ID,
-or an exporter epoch: restarting the exporter in the same process resets its
-counters while retaining the process identity. It cannot relabel older samples
-or establish complete diagnostic-loss coverage.
+Each entered phase records one elapsed observation, including when it throws.
+`openclaw_gateway_rpc_stage_thread_cpu_seconds` records current-thread CPU for
+`planning` and `delivery` only.
 
 ### Event-loop observation windows
 
-`openclaw_liveness_cpu_core_ratio` measures whole-process CPU usage in core
-equivalents, including worker and native threads, and can exceed `1`. Interpret
-it alongside main-thread delay and utilization; see
-[CPU pressure and event-loop delay](/gateway/health#cpu-pressure-and-event-loop-delay).
-
-The event-loop histogram records the maximum delay from each completed Gateway
-health-monitor window. The counter sums the seconds represented by those
-windows. Both are cumulative: a later healthy window does not erase an earlier
-high-delay observation. Readiness, status, and scrape requests consume completed
-observations without advancing or resetting the sampling window.
-
-The monitor samples elapsed event-loop intervals every 20 milliseconds and
+The Gateway health monitor samples the event loop every 20 milliseconds and
 completes a window after at least one second, or sooner for a delay warning.
-It preserves the pending interval across ordinary window resets, so reading
-health before an overdue sample cannot erase that delay. Histogram counts are window counts, not stall
-counts. Histogram quantiles describe window maxima, not the sampled event-loop
-delay distribution or its overall p99. These metrics have no request labels or
-trace attribution and do not identify the JavaScript function that blocked.
+`openclaw_gateway_event_loop_delay_max_seconds` records each window's maximum
+delay, and `openclaw_gateway_event_loop_observed_seconds_total` sums the seconds
+those windows cover. Histogram counts are window counts, not stall counts, and
+quantiles describe window maxima. Collection starts when the exporter runs and
+does not backfill.
 
-Collection uses the plugin enablement above. It starts when an interested
-metrics exporter is running; it does not backfill earlier windows. Intentional
-monitor resets discard the unfinished window. Diagnostic queue drops, the
-exporter's series cap, and process restarts can also lose observations. Watch
-the existing drop counters and the represented-duration counter when assessing
-coverage. Readiness decisions and persistent liveness-warning thresholds are unchanged.
+`openclaw_gateway_main_thread_stall_seconds{task}` records main-thread tasks
+that last at least 250 milliseconds, with buckets at 0.25, 0.5, 1, 2.5, 5, and
+10 seconds. `task` comes from code-owned work scopes. The histogram appears
+only after the first recorded stall.
 
-### Worker request queues
-
-`openclaw_worker_queue_depth{kind}` reports requests awaiting dispatch across
-worker owners of that kind. It includes SQLite writer capacity waiters and scoped
-read-only requests, and excludes requests that already hold an execution slot.
-`openclaw_worker_queue_wait_seconds{kind,request_class}` measures enqueue to
-dispatch; `openclaw_worker_request_seconds{kind,request_class}` measures dispatch
-to reply or failure. Both use the existing duration histogram buckets. Cancellation
-before dispatch removes the queued request without adding a duration sample.
-
-`openclaw_worker_request_phase_seconds{kind,request_class,phase}` breaks completed
-SQLite writer requests into observed intervals, using the same histogram buckets:
-
-| Phase      | Interval                                                                 |
-| ---------- | ------------------------------------------------------------------------ |
-| `dispatch` | Slot allocation through host preparation to the first `postMessage`.     |
-| `delivery` | First `postMessage` to worker receipt, including cold worker startup.    |
-| `input`    | Worker receipt to complete command reconstruction, including all frames. |
-| `prepare`  | Command reconstruction to backend execution.                             |
-| `execute`  | Backend execution, including owner code, admission exchanges, and SQL.   |
-| `result`   | Execution end through cleanup, serialization, and result framing.        |
-| `reply`    | Final reply preparation and posting through broker receipt.              |
-
-The Prometheus subscription enables these timestamps without a restart or a
-diagnostic flag. Large result transfers remain in `result`; input and result
-frames produce one sample per phase for the complete request. Missing or invalid
-intervals produce no sample. Open, close, and failed requests may omit phases they
-never reached. `postMessage` completion overlaps worker activity and is not added
-as another phase. Caller scheduling after broker receipt is outside these phases.
-
-Task kinds use their registered runtime entrypoint names, such as `gitOperations`,
-`preparedModelCatalog`, `codeModeNode`, and `sessionTranscript`. Standalone bundled
-workers have fixed names such as `diskBudget`, `memorySearch`, and `teamReports`.
-Unrecognized SDK worker filenames use `extension`; arbitrary filenames and paths never become
-labels. This replaces the broad `compute` and `other` task buckets and renames
-previous grouped task kinds, so update queries that select those older labels.
-
-SQLite transport kinds remain `sqlite_read` and `sqlite_writer`. Request classes
-retain `open`, `close`, `transcript_read`, `sessions`, `transcripts`,
-`domain_execute`, `plugin_state`, `auth_profiles`, and `cron`. Other commands use a
-fixed operation family, such as `workerInference`, `capture`, or `diagnostic`.
-Audit writer, database lifecycle, and state lease commands have finer labels such
-as `audit.writer.process`, `database.inspectIdle`, and `stateLease.renew`.
-Unknown commands retain `execute`; unknown request classes become `other`.
-The allowlists bound cardinality without publishing session IDs, database paths,
-command suffixes, or caller-provided names. The exporter's shared series cap still
-applies.
-
-The `transcripts` request family includes stored event appends and retention.
-
-Shared-state reads use kind `stateRead` (formerly `state_read`) and the same
-bounded operation-family classifier as SQLite writers. Examples include
-`devicePairing`, `acpSessions`, `workers`, and `cron`; standalone admission reads
-use `admit`. The read owner supplies the operation before queue admission, so
-queue wait and execution use the same class without labeling request payloads.
-
-Dispatch is the host scheduler's allocation of a slot, not a worker-side CPU
-timestamp. Request duration includes preparation, cold worker startup, transport,
-host exchanges, and I/O. General task pools report `task`; SQLite commands retain
-their bounded operation family. These metrics do not separate individual pools
-for the same worker entrypoint, and unscoped one-shot inspection subprocesses are
-outside the queue gauge. Identity and avatar pools share compute admission with other compute pools;
-their queue wait does not by itself prove their own worker limit is too small.
-
-Observations use the existing asynchronous diagnostic queue and begin when a
-consumer subscribes. Queue drops can lose samples or leave a gauge at its last
-delivered value until another request updates it. Check
-`openclaw_diagnostic_async_queue_dropped_total` before interpreting a saturated
-interval. No worker limits, scheduling order, or cancellation behavior change.
-
-```promql
-# Worker wait p99, by kind and bounded request family
-histogram_quantile(0.99,
-  sum by (le, kind, request_class) (rate(openclaw_worker_queue_wait_seconds_bucket[5m])))
-
-# Request classes occupying dispatch slots for the most wall time
-sum by (kind, request_class) (rate(openclaw_worker_request_seconds_sum[5m]))
-
-# Where SQLite writer requests spend their observed wall time
-sum by (request_class, phase) (rate(openclaw_worker_request_phase_seconds_sum[5m]))
-
-# Shared-state read rate, by operation family
-sum by (request_class) (rate(openclaw_worker_request_seconds_count{kind="stateRead"}[5m]))
-```
-
-### Memory and process churn
-
-`openclaw_memory_bytes` exposes `rss`, `heap_total`, `heap_used`, `external`,
-`array_buffers`, `worker_heap_total`, and `worker_heap_used`. RSS covers the
-whole process. The unprefixed heap and native-buffer values cover the main
-isolate; `array_buffers` is included in `external`, so do not add them together.
-These values do not account for every native allocation or allocator arena.
-
-Worker totals sum completed native heap samples from live Workers created after
-the resource registry starts. On Node, this includes direct plugin Workers;
-nested Workers, native-library thread pools (such as Discord DAVE's Rayon pool),
-and V8's internal threads are outside the parent registry.
-The 30-second diagnostics heartbeat starts a nonblocking refresh, retaining at
-most one outstanding request per Worker. Samples expire after 60 seconds and
-are removed when the Worker exits. Compare `openclaw_worker_heap_sampled_count`
-with `openclaw_worker_count`: startup, unavailable APIs, and stalled Workers can
-produce partial totals. No heap snapshot or extra sampling timer is created.
-Both count metrics also expose `script="..."` series: `openclaw_worker_count`
-counts all live Workers for that script, including those awaiting or missing a
-fresh sample, while `openclaw_worker_heap_sampled_count` counts its fresh samples.
-The original unlabeled series retain the aggregate totals. Select
-`{script!=""}` when summing script series to avoid counting the aggregate again.
-`openclaw_worker_heap_used_bytes{script="..."}` sums fresh heap samples for each
-Worker script. Labels use a fixed allowlist of runtime-entrypoint, pooled, and bundled plugin Worker basenames, normalized to
-`.js` in source and packaged runs; unknown, eval, and unwrapped third-party Workers
-use `other`. Full paths and eval source are never recorded. A script's series
-disappears when it has no live, fresh samples; its count series disappear when
-it has no live Workers. Memory-pressure logs include the
-same byte counts and Worker coverage counts, plus `workerHeaps`: the five largest
-individual fresh Worker heaps as `{script, heapUsed, heapTotal}` (bytes), using the same
-bounded script names.
-
-Session transcript database lanes retire after five idle minutes, releasing their
-isolate heaps along with retained readers. A request resets the lane's idle
-deadline; active reads and host callbacks finish before retirement. The next
-request recreates the lane's workers through normal database admission. The
-separate SQLite handle retention window remains 30 minutes.
-
-`openclaw_worker_started_total{script="..."}` and
-`openclaw_worker_retired_total{script="...",reason="..."}` expose cumulative
-starts and confirmed native exits through the same heartbeat. Retirement reasons
-are `idle_timeout`, `memory_pressure`, `closed`, `rotation`, `cancelled`,
-`failure`, or `exit` when an owner did not specify a reason. A retirement request
-does not count until the Worker exits; failed termination and retries do not
-double-count. Counters survive exporter restarts and reset with the process.
-Use `60 * rate(openclaw_worker_started_total[5m])` for starts per minute by
-script. These counts share the registry coverage limits above; they do not
-measure resident memory released by an exit.
-
-`openclaw gateway call diagnostics.lanes --json` also reports `workerCount`,
-`workerPoolCount`, and `workerPools`. Each pool entry contains a process-local
-`poolId`, an allowlisted `script`, and its live `workerCount`. The response lists
-the 100 largest live pools; `workerPoolCount` includes all live pools. Counts
-include pending retirements until native exit and disappear when a pool has no
-live Workers. Direct Workers contribute to `workerCount` without a pool entry.
-These are JavaScript Worker counts, not an operating-system thread census.
-
-`openclaw_child_process_spawn_total{family="...",operation="..."}` counts successful launches
-through OpenClaw's shared spawn and exec owners, including brokered and native
-PTY launches, and the streaming workspace inventory runner. Windows PTYs are
-attributed at their first output or exit after their asynchronous PID publication.
-Diagnostics must be enabled. The existing heartbeat publishes accumulated
-counts after at least one minute, with debug logs reporting counts and rates
-using the actual elapsed interval. Failed launches, direct calls bypassing
-these owners, and descendants started by children are excluded. Families are
-a fixed executable-name allowlist; unrecognized commands become `other`.
-Git launches carry a bounded owner/operation label: `repository.identities`,
-`repository.branches`, `checkout.revision`, `checkout.context`, `checkout.diff`,
-`checkout.baseline`, `pull-request.branch-facts`, `worktree.snapshot`,
-`worktree.cleanup`, `worktree.provision`, `worktree.inspect`,
-`worktree.recovery`, `workspace.inventory`, `workspace.manifest`, `project.clone`,
-`workspace.result-cleanup`, `session.materialize`, or `publication`. Direct host runners also identify
-`github.identity`, `project.checkout`, `update.inspect`, `worktree.config`,
-`worktree.maintenance`, `workspace.sync`, and `workspace.result`. Worker operations retain their admitted
-owner when the parent launches Git, including parallel batches and retries.
-Streaming workspace inventory and pack commands default to `workspace.inventory`
-while preserving an admitted surrounding owner.
-Git launches without an admitted owner use a fixed `unscoped.<command>` label,
-such as `unscoped.config`, `unscoped.rev-parse`, or `unscoped.status`.
-Global Git options and their values are skipped before classifying the command;
-unrecognized commands, aliases, and option layouts use `unscoped.other`.
-These labels replace `unknown` for unscoped launches, so update queries that
-select that label. Invalid explicit owners still use `unknown`.
-Other executable families use bounded owners such as `agent.exec`, `shell.snapshot`,
-and `service.relay`, or fixed fallback classifications such as
-`unscoped.shell-command`, `unscoped.shell`, `unscoped.runtime`, `unscoped.version`,
-`unscoped.gh`, and `unscoped.command`. Relays for agent exec retain `agent.exec`.
-SQLite read launches retain their `sqlite.scoped-read.broker`,
-`sqlite.scoped-read.native`, `sqlite.session.broker`, or `sqlite.session.native` labels.
-Update queries selecting `operation="none"` to select the relevant owners or
-remove the operation filter to retain the per-family view. Linux OOM-protection
-exec wrappers report the logical target family, since the broker can omit the shell.
-Arguments, repository paths, session IDs, and free-text caller names are never recorded.
-For launches per minute grouped by Git owner, use
-`60 * sum by (operation) (rate(openclaw_child_process_spawn_total{family="git"}[5m]))`.
-To retain the previous per-family view, use
-`60 * sum by (family) (rate(openclaw_child_process_spawn_total[5m]))`; this window accommodates
-the minute-batched publication. Neither accounting path changes pressure
-thresholds or user-tool execution.
-
-`workspace.result-cleanup` identifies the post-start worker-placement orphan-ref
-inventory. It examines at most eight checkout roots per full recovery sweep,
-serially, and yields to active Gateway requests. The existing recovery scheduler
-continues unfinished work; completed roots remain recorded only for that startup
-cleanup pass. Normal result settlement still removes its own refs immediately.
+`openclaw_liveness_cpu_core_ratio` measures whole-process CPU in core
+equivalents and can exceed `1`. See
+[CPU pressure and event-loop delay](/gateway/health#cpu-pressure-and-event-loop-delay).
 
 ### Garbage collection duration
 
-`openclaw_gc_duration_seconds` records elapsed garbage collection (GC) duration
-reported by Node.js for the main isolate and instrumented workers. `kind` is
-`scavenge` (minor), `mark_sweep_compact` (major), `incremental`, or
-`weak_processing`, taken from the native entry's `detail.kind`. `thread` is `main`
-or an allowlisted worker script basename; unknown worker scripts use `other`.
-Code Mode Node workers also carry a reusable `slot` label from 1 through 64.
-The worker registry holds a slot until native worker exit, including pending
-retirement, then makes it available for reuse. Concurrent workers beyond 64
-retain script-level attribution without a slot; other worker scripts also retain
-script-level attribution. Slots are not thread IDs or session identities.
-Counters accumulate across occupants of a slot, so a rate window can span more
-than one worker. Older SDK
-producers that omit attribution use `kind="unknown",thread="main"`. SDK-provided
-unknown kinds and worker names fold into `unknown` and `other` at event emission.
-Each observation is one
-GC entry, not CPU time, allocated bytes, or a guaranteed stop-the-world pause.
-Compare its bucket counts with event-loop window maxima to investigate GC as a
-possible contributor to stalls; matching scrape intervals do not prove causality.
+`openclaw_gc_duration_seconds` records elapsed garbage collection time for the
+main isolate and instrumented workers:
 
-Collection uses the existing diagnostics enablement and starts when the
-diagnostics heartbeat observes an interested consumer, such as a metrics exporter. A consumer added
-after heartbeat startup may wait until the next 30-second tick, or longer if the
-event loop is stalled. Entries preceding observer activation are not backfilled.
-Demand is checked when entries are delivered, so a brief consumer gap before the
-next heartbeat can still yield delayed observations. Losing the last
-consumer suppresses new exports; the observer disconnects at the next heartbeat.
-Disabling diagnostics or stopping the heartbeat disconnects the main observer
-immediately and sends worker disconnect requests over their existing memory
-telemetry ports. A busy worker processes the request when its event loop resumes;
-exports are suppressed in the meantime.
+- `kind`: `scavenge` (minor), `mark_sweep_compact` (major), `incremental`, or
+  `weak_processing`.
+- `thread`: `main`, or an allowlisted worker script basename (`other` if
+  unknown).
+- `reason`: Node's callback flag, such as `all_external_memory`, or `other`.
+- `slot`: `1` through `64` for Code Mode Node workers.
 
-The histogram is absent until the first observation, so absence does not prove
-zero GC. Queue drops, the series cap, observation gaps and process restarts limit
-coverage. Diagnostics disable/re-enable preserves the exporter's existing
-counters; restarting the exporter resets them as usual. No extra timer, GC
-trigger, trace attribution or application payload is collected. Worker GC batches
-reuse the memory telemetry port; port closure stops its observer. Workers without
-that port, nested workers outside this registry, and runtimes without native GC
-entries are not covered. Worker exit can lose a final undelivered batch.
+Each observation is one GC entry, not CPU time or a guaranteed stop-the-world
+pause. The histogram is absent until the first observation, so absence does
+not prove zero GC. Bun does not report native GC samples.
+OpenTelemetry's `openclaw.gc.duration_ms` uses the matching `openclaw.gc.kind`,
+`openclaw.gc.thread`, and optional `openclaw.gc.worker_slot` attributes.
 
-The histogram's `_count` and `_sum` are the collection count and total elapsed
-seconds for each label pair. Existing queries that need a single total should
-aggregate the new labels; select `thread="main"` to retain main-isolate scope:
+`openclaw_heap_used_after_major_gc_bytes` records used heap after the latest
+major collection, and `openclaw_heap_used_after_major_gc_timestamp_seconds`
+records when that sample was received. Under a large old-space limit, a minimum
+of `heap_used` over a time window is not a leak signal; compare fresh
+post-major-GC samples instead.
 
-```promql
-sum by (kind, thread) (rate(openclaw_gc_duration_seconds_count[5m]))
-sum by (kind, thread) (rate(openclaw_gc_duration_seconds_sum[5m]))
+### Memory and workers
+
+`openclaw_memory_bytes` exposes `rss`, `heap_total`, `heap_used`, `external`,
+`array_buffers`, `worker_heap_total`, and `worker_heap_used`. `array_buffers` is
+included in `external`; do not add them. On Linux,
+`openclaw_process_anonymous_memory_bytes` reports `RssAnon` (`kind="rss"`) and
+`VmSwap` (`kind="swap"`); other platforms omit it.
+
+Compare `openclaw_worker_heap_sampled_count` with `openclaw_worker_count` to
+detect partial worker samples. Both have an unlabeled aggregate series and
+per-`script` series: select `{script!=""}` when you sum script series.
+`openclaw gateway call diagnostics.lanes --json` also reports `workerCount`,
+`postgresBridgeCount`, `workerPoolCount`, and `workerPools` (the 100 largest live
+pools, each with `poolId`, `script`, and `workerCount`). Do not add
+`postgresBridgeCount` to `workerCount`: direct bridges are in both.
+
+### Heap headroom and a sustained-pressure alert
+
+On Node, heap headroom gauges use `thread="main"` or a bounded worker script
+name:
+
+| Metric                                        | Meaning                                                                                              |
+| --------------------------------------------- | ---------------------------------------------------------------------------------------------------- |
+| `openclaw_heap_size_limit_bytes`              | V8 heap limit; the smallest limit among fresh workers of a script                                    |
+| `openclaw_heap_used_ratio`                    | Used heap divided by its limit; the largest ratio among fresh workers of a script                    |
+| `openclaw_heap_old_generation_after_gc_bytes` | `old_space` plus `large_object_space` at the last observed major GC; the largest among fresh workers |
+| `openclaw_heap_old_generation_after_gc_ratio` | That post-GC byte count divided by the isolate's limit; the largest ratio among fresh workers        |
+
+The post-GC gauges are absent until a major collection is observed. Bun omits
+these V8-specific gauges. Use the exported ratios directly: dividing grouped
+bytes by grouped limits can combine different workers. A starting alert rule:
+
+```yaml
+groups:
+  - name: openclaw-heap
+    rules:
+      - alert: OpenClawSustainedHeapPressure
+        expr: openclaw_heap_old_generation_after_gc_ratio > 0.70
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "OpenClaw retained heap exceeds 70% of its V8 limit"
+          description: "Inspect heap headroom, worker coverage, GC duration, and external memory before reducing the heap limit."
 ```
 
-To locate a busy Code Mode isolate and compare its latest used heap with its
-actual V8 limit:
+## Plugin metric families
 
-```promql
-60 * rate(openclaw_gc_duration_seconds_count{thread="code-mode-node.worker.js",kind="mark_sweep_compact",slot!=""}[5m])
-openclaw_code_mode_worker_heap_bytes{kind="used"}
-  / ignoring(kind) openclaw_code_mode_worker_heap_bytes{kind="limit"}
+Enabling Prometheus alone exports core metrics, not every plugin's metrics. To add a plugin's counters, gauges, and histograms to the same scrape, set `plugins.entries.<id>.allowMetrics` to `true` for **that plugin**. If omitted or `false`, its `api.metrics` is undefined. Other plugins are unaffected.
+
+```json5
+{
+  plugins: {
+    entries: {
+      "diagnostics-prometheus": { enabled: true },
+      "my-plugin": { enabled: true, allowMetrics: true },
+    },
+  },
+}
 ```
 
-`openclaw_code_mode_worker_heap_bytes` reuses the existing memory heartbeat and
-labels samples by `slot` and `kind="used"` or `kind="limit"`. Gauges disappear at
-the next memory sample after worker exit or stale sampling; missing limits are
-omitted on runtimes without V8. The script-level worker heap metrics continue to
-include all workers, including slot overflow. No additional heap interrupt or
-sampling timer is introduced.
+This opt-in covers plugin-published metrics only. Core measurements and plugin HTTP routes are unaffected. All scrape readers see these metrics, so exclude secrets and personal identifiers from labels. Enable the plugin and exporter separately. Plugins can register early and keep running across exporter restarts. Samples without listeners are discarded. Only `diagnostics-prometheus` exports these families.
 
-OpenTelemetry's `openclaw.gc.duration_ms` uses the corresponding
-`openclaw.gc.kind`, `openclaw.gc.thread`, and optional `openclaw.gc.worker_slot`
-attributes.
+Plugin code can use the optional API:
+
+```ts
+const metrics = api.metrics?.register({
+  families: [
+    { name: "retain_total", type: "counter", help: "Retains by outcome", labels: ["outcome"] },
+    {
+      name: "recall_seconds",
+      type: "histogram",
+      help: "Recall latency",
+      buckets: [0.05, 0.1, 0.5, 1, 5],
+    },
+  ],
+});
+metrics?.counter("retain_total").inc({ outcome: "ok" });
+metrics?.histogram("recall_seconds").observe({}, 0.12);
+```
+
+- The host prefixes families with `openclaw_plugin_<plugin id>_`, replacing ID characters outside `[a-z0-9_]` with `_`. For `my-plugin`, the example exports `openclaw_plugin_my_plugin_retain_total`. Names must be unique across all plugins and families, including reserved histogram suffixes `_bucket`, `_sum` and `_count`.
+- Names match `[a-z][a-z0-9_]*`, counters end in `_total`, label names are declared up front, and histogram buckets are finite and strictly ascending. `register()` throws on an invalid declaration, so the error shows up when the plugin loads.
+- Every sample must carry exactly the declared labels. A sample with other labels is dropped and the plugin logger warns once per family. Label values that fail the low-cardinality policy (`[A-Za-z0-9_.:-]`, up to 120 characters) are exported as `other`.
+- A counter `inc(labels, 0)` exports that label set at 0 before its first event, so `rate()`, `increase()` and `absent()` can tell an idle label set from a missing one. On an existing label set it changes nothing. The label set counts against the family limit like any other.
+- Families share capacity without reservations, up to 128 label sets per family. See `openclaw_prometheus_family_series_dropped_total{family="openclaw_plugin_..."}` for drops.
+- Samples are recorded only while the exporter runs and reset when it stops, like core metrics. Record from runtime paths (routes, services, hooks): the exporter starts after plugins register.
+- Only published instances record samples. During reload, the replacement can register identical families, but OpenClaw discards its samples (including from `register()` and service startup) until commit. The previous instance continues recording and needs no re-registration after rollback.
+- Repeating `register()` replaces all families for that instance. Omitted families disappear next scrape and previous recorders stop. Changes to type, help, labels or buckets reset the family after reload commits, on previous instance disposal or the first new sample, whichever comes first.
+- When a plugin instance is disposed (disabled, uninstalled, or replaced by a committed reload), the families no other instance of that plugin still declares are dropped from the scrape and their names are released. Its retained recorders stop recording, and `register()` on its retained `api.metrics` throws.
+- The TypeScript type is `NonNullable<OpenClawPluginApi["metrics"]>`; the SDK exports no separate name for it.
 
 ## Label policy
 
-<AccordionGroup>
-  <Accordion title="Bounded, low-cardinality labels">
-    Prometheus labels stay bounded and low-cardinality. The exporter does not emit raw diagnostic identifiers such as `runId`, `sessionKey`, `sessionId`, `callId`, `toolCallId`, message IDs, chat IDs, or provider request IDs.
+Prometheus omits raw diagnostic identifiers including `runId`, `sessionKey`, `sessionId`, `callId`, `toolCallId`, message IDs, chat IDs and provider request IDs. The exporter replaces labels outside its low-cardinality character policy with `unknown`, `other` or `none` by metric. Scoped agent session keys use the same metric-specific fallback.
 
-    Label values are redacted and must match OpenClaw's low-cardinality character policy. Values that fail the policy are replaced with `unknown`, `other`, or `none`, depending on the metric. Labels that look like scoped agent session keys are also replaced with `unknown`.
+Prometheus output never contains:
 
-  </Accordion>
-  <Accordion title="Series cap and overflow accounting">
-    The exporter caps retained time series in memory at **2048** series across counters, gauges, and histograms combined. New series beyond that cap are dropped, and `openclaw_prometheus_series_dropped_total` increments by one each time.
+- prompt text, response text, tool inputs, tool outputs, system prompts
+- Talk transcripts, audio payloads, call ids, room ids, handoff tokens, turn ids, and raw session ids
+- raw provider request IDs
+- session keys and session IDs
+- hostnames, file paths, secret values
 
-    Watch this counter as a hard signal that an attribute upstream is leaking high-cardinality values. The exporter never lifts the cap automatically; if it climbs, fix the source rather than disabling the cap.
+### Series cap and overflow
 
-  </Accordion>
-  <Accordion title="What never appears in Prometheus output">
-    - prompt text, response text, tool inputs, tool outputs, system prompts
-    - Talk transcripts, audio payloads, call ids, room ids, handoff tokens, turn ids, and raw session ids
-    - raw provider request IDs (only bounded hashes, where applicable, on spans — never on metrics)
-    - session keys and session IDs
-    - hostnames, file paths, secret values
+The exporter retains at most **16,576 aggregate label sets** across counters,
+gauges, and histograms. Each histogram label set uses one entry, regardless of
+its bucket count; each bound of `openclaw_gateway_ws_event_frame_bytes` uses its
+own entry. Each family also has its own ceiling, listed in the
+[metric catalog](/gateway/prometheus-metrics). Ceilings do not reserve capacity,
+so at total saturation a new label set can be refused in any family.
 
-  </Accordion>
-</AccordionGroup>
+Existing series keep updating when a budget is full. Refused new label sets
+increment `openclaw_prometheus_series_dropped_total` and
+`openclaw_prometheus_family_series_dropped_total{family="..."}`, and the exporter
+logs one warning per affected family per process. These counters count refused
+observations, not unique label sets, and reset when the exporter stops. The
+exporter never raises its cap automatically.
 
 ## PromQL recipes
 
@@ -737,24 +507,19 @@ attributes.
 # Gateway RPC requests per second by method
 sum by (method) (rate(openclaw_gateway_rpc_requests_total[5m]))
 
-# Model catalog calls per minute by caller and request shape over ten minutes
-60 * sum by (client_kind, source, view, scope, refresh, prepared_only)
-  (rate(openclaw_models_list_requests_total[10m]))
-
 # 95th percentile first-response latency by method
 histogram_quantile(
   0.95,
   sum by (le, method) (rate(openclaw_gateway_rpc_first_response_seconds_bucket[5m]))
 )
 
-# 95th percentile operator request start-queue wait by method
-histogram_quantile(
-  0.95,
-  sum by (le, method) (rate(openclaw_gateway_rpc_queue_wait_seconds_bucket[5m]))
+# Polling attribution by client
+sum by (method, client_kind) (
+  rate(openclaw_gateway_rpc_client_requests_total{method=~"cron.list|models.list"}[5m])
 )
 
-# Tokens per second, split by provider
-sum by (provider) (rate(openclaw_model_tokens_total[1m]))
+# Reported total tokens per second by provider (5-minute average, not engine throughput)
+sum by (provider) (rate(openclaw_model_tokens_total{token_type="total"}[5m]))
 
 # Spend (USD) over the last hour, by model
 sum by (model) (increase(openclaw_model_cost_usd_total[1h]))
@@ -772,34 +537,30 @@ histogram_quantile(
   sum by (le, lane) (rate(openclaw_queue_lane_wait_seconds_bucket[5m]))
 ) < 2
 
+# Current session load
+sum(openclaw_sessions_active)
+
+# p50 raw event frame size by event; use 0.90 for p90
+histogram_quantile(0.50,
+  sum by (event, le) (rate(openclaw_gateway_ws_event_frame_bytes[5m])))
+
 # Skill usage, split by bounded source
 sum by (skill, source) (increase(openclaw_skill_used_total[24h]))
 
 # Dropped Prometheus series (cardinality alarm)
 increase(openclaw_prometheus_series_dropped_total[15m]) > 0
 
+# Families losing new label sets (do not sum this with the aggregate counter)
+sum by (family) (increase(openclaw_prometheus_family_series_dropped_total[15m])) > 0
+
 # Completed windows whose maximum delay exceeded one second
 increase(openclaw_gateway_event_loop_delay_max_seconds_count[5m])
   - increase(openclaw_gateway_event_loop_delay_max_seconds_bucket{le="1"}[5m])
 
-# Seconds represented by exported event-loop windows
-increase(openclaw_gateway_event_loop_observed_seconds_total[5m])
-
-# Observed GC entries whose elapsed duration exceeded one second
-increase(openclaw_gc_duration_seconds_count[5m])
-  - increase(openclaw_gc_duration_seconds_bucket{le="1"}[5m])
+# GC collections and elapsed GC seconds per second, by kind and thread
+sum by (kind, thread) (rate(openclaw_gc_duration_seconds_count[5m]))
+sum by (kind, thread) (rate(openclaw_gc_duration_seconds_sum[5m]))
 ```
-
-Run, harness-run, model-call (including synthetic model turns), and message-dispatch
-duration histograms preserve the existing bounds through 600 seconds and add
-900, 1800, and 3600 seconds. Each label set expands into 22 scrape series.
-Other duration histograms keep their existing bounds.
-
-Percentiles remain bucket-based estimates; observations above one hour still
-fall only in `+Inf`. Upgrading cannot recover the distribution of historical
-overflow samples. During a rolling upgrade, avoid pooling instances with
-different bucket layouts, and use a query window containing only samples from
-the new layout when evaluating long-run percentiles.
 
 <Tip>
 Prefer `gen_ai_client_token_usage` for cross-provider dashboards: it follows the OpenTelemetry GenAI semantic conventions and is consistent with metrics from non-OpenClaw GenAI services.
@@ -843,7 +604,7 @@ OpenClaw supports both surfaces independently. You can run either, both, or neit
     The caller authenticated, but its effective operator scopes do not include `operator.read`. This happens when an identity-bearing auth mode such as `trusted-proxy` maps the scraper to a [named role](/gateway/operator-scopes) whose scope ceiling excludes reads. Grant the scraper role `operator.read` (or `operator.write` / `operator.admin`, which imply it).
   </Accordion>
   <Accordion title="`openclaw_prometheus_series_dropped_total` is climbing">
-    A new attribute is exceeding the **2048**-series cap. Inspect recent metrics for an unexpectedly high-cardinality label and fix it at the source. The exporter intentionally drops new series instead of silently rewriting labels.
+    A family ceiling or the hard total cap is full. Inspect `openclaw_prometheus_family_series_dropped_total` and the once-per-family warning to identify affected metrics. Check the family's label count and the total retained label sets. The exporter drops new label sets without rewriting them; unused capacity in other families does not block admission.
   </Accordion>
   <Accordion title="Prometheus shows stale series after a restart">
     The plugin keeps state in memory only. After a Gateway restart, counters reset to zero and gauges restart at their next reported value. Use PromQL `rate()` and `increase()` to handle resets cleanly.
@@ -852,7 +613,8 @@ OpenClaw supports both surfaces independently. You can run either, both, or neit
 
 ## Related
 
+- [Prometheus metric catalog](/gateway/prometheus-metrics) — every core metric family, generated from source
 - [Diagnostics export](/gateway/diagnostics) — local diagnostics zip for support bundles
 - [Health and readiness](/gateway/health) — `/healthz` and `/readyz` checks
-- [Logging](/logging) — file-based logging
+- [Logging](/gateway/logging) — file-based logging
 - [OpenTelemetry export](/gateway/opentelemetry) — OTLP push for traces, metrics, and logs

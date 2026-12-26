@@ -14,6 +14,13 @@ The registration call itself, and the two optional capabilities a registered har
 
 **Import:** `openclaw/plugin-sdk/agent-harness`
 
+For an ephemeral `/btw` answer, a native `runSideQuestion` hook can fork its own
+thread. A harness without a native fork can call
+`params.prepareIsolatedSideQuestion()`: the host runs the question as an OpenClaw
+fork of the session and returns `kind: "handled"` with the answer. Return its
+`result`. Do not persist it in the parent conversation or reuse the preparer after
+the hook returns.
+
 ```typescript
 import type { AgentHarnessV2 } from "openclaw/plugin-sdk/agent-harness";
 import { definePluginEntry } from "openclaw/plugin-sdk/plugin-entry";
@@ -49,11 +56,36 @@ export default definePluginEntry({
 });
 ```
 
+### Native-aware attempt contract (V3)
+
+A native harness that owns model selection and authentication can opt into
+`AgentHarnessV3` with `attemptContractVersion: 3`. The host recognizes this
+only on the registered harness captured by native-session preparation. A caller's
+`expectedSessionRuntimeOwnership` field cannot opt a harness in.
+
+V3 keeps the V2 host-prepared branch unchanged: `thinkLevel` and
+`hostCapabilities` remain required. When the captured session owns both the model
+and native authentication, `thinkLevel` instead carries the explicit requested
+intent and may be absent. The host omits levels known to come from host inference;
+an unspecified explicitness flag retains a supplied level for existing callers.
+Absence means preserve the native runtime's configured
+or model default; it does not mean `"off"`. Do not derive a replacement from the
+outer provider/model placeholder.
+
+Type every supplied attempt callback against the same V3 input: `runAttempt`,
+`classify`, and `finalizeSettledTurn`. Their V3 function types reject a callback
+that accepts only V2 input. Finalization retains the native/host distinction and
+removes host capabilities as before. The existing registration method accepts
+V1, V2, and V3 harnesses; V1/V2 required thinking and implicit-default behavior
+remain unchanged. Bundled harnesses adopt V3 separately.
+
 `authBootstrap` is intentionally absent from this generic example. Add
 `authBootstrap: "harness"` only when the harness meets the
 [harness-owned auth bootstrap contract](/plugins/sdk-agent-harness/core-ownership#harness-owned-auth-bootstrap).
 
-### Executor controller plugins
+<a id="executor-controller-plugins" />
+
+### Hosted workspaces and executor lifecycle
 
 A harness with a provider-managed workspace may declare
 `workspaceEnvironment: { kind: "provider-hosted", label: "Provider workspace" }`.
@@ -63,66 +95,20 @@ Declare it only for the active hosted configuration, not a self-hosted executor.
 This presentation metadata grants no availability, authentication, placement, or
 file-synchronization capability; those stay with their existing owners.
 
-A harness can delegate self-hosted executor connection management to a separate
-plugin. Register one controller with `api.registerAgentExecutorController(...)`.
-The registry assigns ownership from the registering plugin's ID; the controller
-does not choose another ID or register a second harness.
+`api.registerAgentExecutorController` has been removed. For Agents API
+self-hosted execution, configure an external lifecycle owner for session-scoped
+startup, reconnection, and cleanup; see the
+[self-hosted execution guide](/plugins/agentsapi#self-hosted-execution).
+This does not automatically replace an existing controller plugin. Before
+upgrading, retire its controlled sessions using the previous OpenClaw version
+and original plugin, verify their executors stopped, then remove
+`executorController` configuration. Saved controlled bindings are retained and
+refused until that cleanup is complete.
 
-Declare `activation.onAgentHarnesses` with the runtime IDs that use this
-controller, for example `["my-harness"]`. This manifest hint includes the plugin
-in the prepared runtime registry without registering a harness. Startup
-activation alone does not include the plugin in every model-selected registry.
-
-```typescript
-import type { AgentExecutorController } from "openclaw/plugin-sdk/agent-harness-runtime";
-
-const controller: AgentExecutorController = {
-  workspaceDirectory: "/srv/agent/workspace",
-  async ensure(binding, context) {
-    context.assertCurrent();
-    await connectExecutor(binding, context.signal);
-    context.assertCurrent();
-  },
-  async retire(binding, context) {
-    context.assertCurrent();
-    await disconnectExecutor(binding, context.signal);
-    context.assertCurrent();
-  },
-};
-
-api.registerAgentExecutorController(controller);
-```
-
-`workspaceDirectory` is an absolute path on the executor. It can differ from the
-Gateway's workspace. `AgentExecutorBinding` contains `sessionKey`, `agentId`,
-`nativeSessionId`, `environmentId`, `remoteUrl`, and `workspaceDirectory`.
-`ensure` connects or reconnects that exact environment without creating duplicates; `retire`
-releases that environment's connection and has no additional effect when repeated. Neither operation creates
-or deletes the native agent session. The controller owns its transport,
-credentials, and process management. For Agents API, each native session owns
-its direct executor process; multiple sessions can share the same host and
-persistent workspace. Readiness and connection requests are separate: the
-harness invokes `ensure` for a current `environment_connection` action, including
-while its input submission waits, rather than probing before every turn.
-
-Harness implementations import `resolveAgentExecutorController(pluginId)` from
-`openclaw/plugin-sdk/agent-harness-runtime` and resolve the explicitly configured
-plugin during an admitted invocation. Resolution uses only that invocation's
-registry and fails for a missing, disabled, or unavailable owner. It does not
-activate plugins or fall back to a process-global registry. Handles expire when
-their registry generation or owner retires or their registration is replaced;
-resolve a new handle in each invocation instead of caching one across turns.
-
-Pass an `AgentExecutorContext` with a required `signal` and `assertCurrent`.
-The host combines caller cancellation with registry and plugin lifetime, checks
-authority before and after each operation, and preserves the caller's scope when
-the controller calls `assertCurrent`. Controller implementations must honor the
-signal and recheck authority after awaits and before each side effect. The
-assertion expires when the operation finishes.
-
-The harness retains session binding persistence, native readiness checks, work
-settlement before retirement, and retryable cleanup. An executor controller
-does not confer permission to reset unrelated sessions or stop a shared runtime.
+The published `AgentExecutorController`, `AgentExecutorBinding`, and
+`AgentExecutorContext` types remain available for compatibility.
+`resolveAgentExecutorController(pluginId)` now reports that the capability has
+been removed; it cannot resolve an active executor controller.
 
 A harness whose `reset` cannot settle required native work throws
 `AgentHarnessSessionCleanupError` from `openclaw/plugin-sdk/agent-harness-runtime`.
@@ -168,6 +154,11 @@ agent capabilities.
 Host-authorized calls must use the supplied model and credential without substitution.
 Harnesses using the shared host-prepared completion helper
 preserve the exact route, deadline, sampling options, and empty tool surface.
+Callers can mark internal sampling defaults with `streamParamsMode: "preferred"`.
+On the Codex ChatGPT token-sharing route, this lets Codex omit unsupported token
+and temperature limits. Without that opt-in, Codex rejects explicit limits on
+that route before inference. Codex API-key calls keep their sampling limits.
+The mode does not change the selected route or credential.
 Harness-authorized calls may resolve only the supplied prepared
 route and scoped profiles, or the harness's native account when the plan leaves
 auth to the harness. The harness must not switch routes, reuse a native thread,
@@ -203,15 +194,25 @@ reasoning-privacy guarantee. Except for the documented Agents API limitation,
 if the harness cannot enforce isolation, omit the capability.
 Callers that require isolated completion then reject the run before invoking that
 harness; OpenClaw does not replay the request through another runtime.
+
+`outputSchema`, when present, carries an advisory JSON Schema for native
+final-output constraint. The host forwards the schema by reference only when
+its JSON encoding fits within 1 KiB; otherwise it is not forwarded natively.
+Callers must not mutate it after handoff. Harnesses may use the schema when
+their transport supports structured output. A
+harness may retry with a prompt-level constraint when its transport explicitly
+rejects the schema dialect; callers remain responsible for validating the
+returned value.
+
 Plugin callers request isolated execution through
 `api.runtime.llm.complete({ execution: { mode: "isolated-agent-runtime" } })`;
 the harness callback is the provider-side enforcement SPI, not a second caller
 API.
 
-The legacy `runIsolatedCompletion(params)` host-auth-only capability is
-deprecated and remains available for external plugins through 2026-10-12.
-Implement V2 for harness-owned or native authentication; OpenClaw never invents
-a host credential when only the legacy capability is present.
+The deprecated `runIsolatedCompletion(params)` accepts only host authentication.
+Migrate to `runIsolatedCompletionV2` and read `params.authorization` to
+distinguish host and harness ownership. OpenClaw never invents a host credential
+when only the legacy capability is present.
 
 Native agent servers often have ambient built-in tools even when OpenClaw sends
 an empty tool list. Disable and attest those native capabilities for the fresh

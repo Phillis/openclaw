@@ -57,6 +57,8 @@ Onboarding imports require a fresh OpenClaw setup. If you already have local Ope
     - Claude skills with a `SKILL.md` file are copied into the OpenClaw workspace skills directory.
     - Claude command Markdown files under `.claude/commands/` or `~/.claude/commands/` are converted into OpenClaw skills with `disable-model-invocation: true`.
 
+    If a discovered skills directory cannot be read, migration stops before importing anything. Fix access to the directory named in the error, then retry.
+
   </Accordion>
 </AccordionGroup>
 
@@ -78,6 +80,8 @@ OpenClaw refuses to execute hooks, trust permission allowlists, or decode opaque
 ## Source selection
 
 Without `--from`, OpenClaw inspects the default Claude Code home at `~/.claude`, the sampled Claude Code `~/.claude.json` state file, and the Claude Desktop MCP config on macOS.
+
+To import a copied Claude Code home, select its `.claude` directory, for example `--from /backup/home/.claude` or `--import-source /backup/home/.claude` during onboarding. User-scope Claude Code MCP servers are read from the sibling `/backup/home/.claude.json`, not from the current machine's home. If that file is missing, no user-scope Claude Code MCP servers are imported.
 
 When `--from` points at a project root, OpenClaw imports only that project's Claude files, such as `CLAUDE.md`, `.claude/settings.json`, `.claude/commands/`, `.claude/skills/`, and `.mcp.json`. It does not read your global Claude home during a project-root import.
 
@@ -142,7 +146,15 @@ openclaw migrate apply claude --json --yes
 
 ## Troubleshooting
 
+Source text must be an ordinary file. Optional unreadable settings are skipped;
+instructions and commands that become special files are refused before changing
+destinations or creating backups. Restore an ordinary source file and retry.
+Symlinks to ordinary source files remain supported.
+
 <AccordionGroup>
+  <Accordion title="A Claude configuration file is not valid UTF-8">
+    Migration stops before importing when a Claude JSON source contains invalid UTF-8 bytes. Re-save or re-encode the file named in the error as UTF-8, then retry. The source file and existing OpenClaw config remain unchanged. Valid Unicode, including a literal replacement character (`�`), is preserved.
+  </Accordion>
   <Accordion title="Claude state lives outside ~/.claude">
     Pass `--from /actual/path` (CLI) or `--import-source /actual/path` (onboarding).
   </Accordion>

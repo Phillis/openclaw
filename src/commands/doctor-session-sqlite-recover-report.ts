@@ -6,14 +6,22 @@ import type { SessionStoreTarget } from "../config/sessions/targets.js";
 import { hasDeferredPluginSessionImport } from "../infra/deferred-plugin-session-sources.js";
 import { openNodeSqliteDatabase } from "../infra/node-sqlite.js";
 import {
+  readMigrationArtifactIdentity,
+  sameMigrationArtifact,
+} from "../infra/session-sqlite-migration-artifact.js";
+import type { DoctorSessionSqliteIssue } from "../infra/session-sqlite-migration-issues.js";
+import {
+  assertSafeSessionSqliteMigrationDirectory,
   findLatestFailedSessionSqliteMigrationManifest,
   resolveSessionSqliteMigrationRunsDir,
+  writeSessionSqliteMigrationManifest,
   type SessionSqliteMigrationTargetInput,
 } from "../infra/session-sqlite-migration-manifest.js";
 import {
   resolveTargetSqliteOptions,
   resolveTargetSqlitePath,
 } from "../infra/session-sqlite-migration-readers.js";
+import { isSqliteCorruptionError } from "../infra/sqlite-error-diagnostics.js";
 import {
   assertSqliteIntegrity,
   classifySqliteFtsIntegrityFindings,
@@ -39,6 +47,7 @@ import {
   readActiveSqliteTranscriptFiles,
   summarizeDoctorSessionSqliteReport,
 } from "./doctor-session-sqlite-diagnostics.js";
+import { readLegacySessionRecords } from "./doctor-session-sqlite-discovery.js";
 import {
   createSessionSqliteMigrationFailureIssue,
   writeSessionSqliteMigrationFailureReports,
@@ -59,7 +68,6 @@ const CANONICAL_AGENT_INDEX_NAMES = getCanonicalSqliteNamedIndexContracts(
   OPENCLAW_AGENT_SCHEMA_SQL,
 ).map((index) => index.name);
 
-/** Restores the latest failed migration run and validates only selected manifest targets. */
 export async function recoverDoctorSessionSqliteTargets(params: {
   env: NodeJS.ProcessEnv;
   targets: readonly SessionStoreTarget[];
@@ -72,12 +80,23 @@ export async function recoverDoctorSessionSqliteTargets(params: {
     ...target,
     sqlitePath: resolveTargetSqlitePath(target, params.env),
   }));
-  const failedRun = findLatestFailedSessionSqliteMigrationManifest(params.env, trustedTargets);
+  const { failedRun, recoveredCorruptTargets } = await withAgentDatabaseMaintenanceLease(
+    { env: params.env },
+    async (maintenance) => {
+      rebindRestoredLegacyRegistries(params.recoveryInventory, trustedTargets, maintenance);
+      const latestFailed = findLatestFailedSessionSqliteMigrationManifest(
+        params.env,
+        trustedTargets,
+      );
+      return {
+        failedRun: latestFailed,
+        recoveredCorruptTargets: latestFailed
+          ? []
+          : await recoverCorruptSqliteTargets(params.targets, params.env, maintenance),
+      };
+    },
+  );
   if (!failedRun) {
-    const recoveredCorruptTargets = await withAgentDatabaseMaintenanceLease(
-      { env: params.env },
-      (maintenance) => recoverCorruptSqliteTargets(params.targets, params.env, maintenance),
-    );
     const retainedReports: DoctorSessionSqliteTargetReport[] = [...recoveredCorruptTargets];
     for (const target of trustedTargets) {
       const recovered = recoveredCorruptTargets.find(
@@ -197,6 +216,89 @@ export async function recoverDoctorSessionSqliteTargets(params: {
   return report;
 }
 
+function rebindRestoredLegacyRegistries(
+  inventory: ReturnType<typeof collectRecoveryInventory> | undefined,
+  targets: readonly SessionSqliteMigrationTargetInput[],
+  maintenance: OpenClawStateLeaseContext,
+): void {
+  for (const [archivePath, refs] of inventory?.references ?? []) {
+    const first = refs[0]!;
+    if (first.move.kind !== "legacy-store") {
+      continue;
+    }
+    const target = targets.find(
+      (candidate) =>
+        candidate.agentId === first.target.agentId &&
+        candidate.storePath === first.target.storePath &&
+        candidate.sqlitePath === first.target.sqlitePath,
+    );
+    if (
+      !target ||
+      refs.some(
+        (ref) =>
+          !ref.trusted ||
+          ref.consumedByRestore ||
+          !ref.run.manifest.completedAt ||
+          ref.run.manifest.failedAt ||
+          ref.target.validationBeforeArchive !== "passed" ||
+          ref.target.agentId !== target.agentId ||
+          ref.target.storePath !== target.storePath ||
+          ref.target.sqlitePath !== target.sqlitePath ||
+          ref.move.kind !== "legacy-store" ||
+          !ref.target.completedMoves.some((move) => move.archivePath === archivePath),
+      )
+    ) {
+      continue;
+    }
+    const moves = refs.flatMap((ref) =>
+      [...ref.target.plannedMoves, ...ref.target.completedMoves].filter(
+        (move) => move.archivePath === archivePath,
+      ),
+    );
+    let identity: ReturnType<typeof readMigrationArtifactIdentity>;
+    try {
+      assertSafeSessionSqliteMigrationDirectory(path.dirname(archivePath));
+      identity = readMigrationArtifactIdentity(archivePath);
+      if (
+        moves.every(
+          (move) => move.artifact && sameMigrationArtifact(move.artifact.identity, identity),
+        ) ||
+        !moves.every(
+          (move) =>
+            move.kind === "legacy-store" &&
+            move.artifact?.disposal.state === "retained" &&
+            (["dev", "mtimeNs", "size", "sha256"] as const).every(
+              (key) => move.artifact!.identity[key] === identity[key],
+            ),
+        )
+      ) {
+        continue;
+      }
+      const issues: DoctorSessionSqliteIssue[] = [];
+      readLegacySessionRecords(target, issues, { sourcePath: archivePath });
+      if (
+        issues.length ||
+        !sameMigrationArtifact(readMigrationArtifactIdentity(archivePath), identity)
+      ) {
+        continue;
+      }
+    } catch {
+      continue;
+    }
+    for (const run of new Set(refs.map((ref) => ref.run))) {
+      maintenance.assertOwned();
+      for (const ref of refs.filter((candidate) => candidate.run === run)) {
+        for (const move of [...ref.target.plannedMoves, ...ref.target.completedMoves]) {
+          if (move.archivePath === archivePath) {
+            move.artifact!.identity = identity;
+          }
+        }
+      }
+      writeSessionSqliteMigrationManifest(run);
+    }
+  }
+}
+
 async function recoverCorruptSqliteTargets(
   targets: readonly SessionStoreTarget[],
   env: NodeJS.ProcessEnv,
@@ -204,7 +306,6 @@ async function recoverCorruptSqliteTargets(
 ): Promise<DoctorSessionSqliteTargetReport[]> {
   const reports: DoctorSessionSqliteTargetReport[] = [];
   for (const target of targets) {
-    // A prior repair may have yielded or lost its lease; later targets can rename files.
     maintenance.assertOwned();
     const databaseOptions = resolveTargetSqliteOptions(target, env);
     const sqlitePath = resolveOpenClawAgentSqlitePath(databaseOptions);
@@ -229,7 +330,13 @@ async function recoverCorruptSqliteTargets(
     if (inspection.ok) {
       continue;
     }
-    if (hasDatabase && !isSqliteCorruptionError(inspection.error)) {
+    if (
+      hasDatabase &&
+      !isSqliteCorruptionError(inspection.error) &&
+      !["SqliteIntegrityError", "SqliteRepairableForeignKeyError"].includes(
+        (inspection.error as Error | undefined)?.name ?? "",
+      )
+    ) {
       reports.push(
         createRecoverInspectionFailureTargetReport(target, sqlitePath, inspection.error),
       );
@@ -266,8 +373,9 @@ async function repairCanonicalIndexesForRecovery(
   maintenance: OpenClawStateLeaseContext,
 ): Promise<{ ok: true } | { error: unknown; ok: false }> {
   try {
+    // Index drift (rows missing from an index) is only found and repaired by a full integrity check.
     await migrateOpenClawAgentDatabaseForMaintenance(
-      { agentId: databaseOptions.agentId, pathname: sqlitePath },
+      { agentId: databaseOptions.agentId, pathname: sqlitePath, integrityCheck: "full" },
       maintenance,
     );
     maintenance.assertOwned();
@@ -283,8 +391,6 @@ async function repairCanonicalIndexesForRecovery(
     }
     return { ok: true };
   } catch (error) {
-    // A refused or failed index repair does not authorize replacing the data.
-    // Keep the source available for the owning build or a later maintenance attempt.
     return { error, ok: false };
   }
 }
@@ -306,8 +412,6 @@ function inspectSqliteForRecovery(
       fs.copyFileSync(sourcePath, inspectionFilePath, fs.constants.COPYFILE_EXCL);
       fs.chmodSync(inspectionFilePath, 0o600);
     }
-    // Writable inspection of the disposable copy lets SQLite roll back a hot
-    // journal without changing the original forensic file set.
     database = openNodeSqliteDatabase(inspectionPath);
     database.exec(`PRAGMA busy_timeout = ${OPENCLAW_SQLITE_BUSY_TIMEOUT_MS};`);
     database.exec("PRAGMA trusted_schema = OFF;");
@@ -319,9 +423,7 @@ function inspectSqliteForRecovery(
         ftsOnly = Boolean(
           classifySqliteFtsIntegrityFindings(database, error.findings, AGENT_FTS_SCHEMAS),
         );
-      } catch {
-        // An unreadable file is never eligible for derived-index repair.
-      }
+      } catch {}
     }
   }
   try {
@@ -370,21 +472,6 @@ function createRecoverInspectionFailureTargetReport(
     message: `${sqlitePath}: ${String(error)}`,
   });
   return report;
-}
-
-function isSqliteCorruptionError(error: unknown): boolean {
-  const code = error && typeof error === "object" ? (error as { code?: unknown }).code : undefined;
-  if (code === "SQLITE_CORRUPT" || code === "SQLITE_NOTADB") {
-    return true;
-  }
-  const message = String(error).toLowerCase();
-  return (
-    message.includes("database disk image is malformed") ||
-    message.includes("not a database") ||
-    message.includes("sqlite quick_check failed") ||
-    message.includes("sqlite integrity_check failed") ||
-    message.includes("sqlite foreign_key_check failed")
-  );
 }
 
 function isCanonicalAgentIndexCorruptionError(error: unknown): boolean {

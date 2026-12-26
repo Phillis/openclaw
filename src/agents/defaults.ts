@@ -1,22 +1,17 @@
 import type { ProviderRuntimeModel } from "../plugins/provider-runtime-model.types.js";
 
-// Defaults for agent metadata when upstream does not supply them.
-// Keep this aligned with the product-level latest-model baseline.
 export const DEFAULT_PROVIDER = "openai";
-export const DEFAULT_MODEL = "gpt-6-astra";
-// Conservative fallback used when model metadata is unavailable.
 export const DEFAULT_CONTEXT_TOKENS = 200_000;
-/** Output-token cap used when no authored, provider, or catalog limit exists. */
 export const DEFAULT_MODEL_MAX_TOKENS = 32_768;
-// The former fixed fallback. Small windows never resolve below it unless the window is smaller.
 const DEFAULT_MODEL_MAX_TOKENS_FLOOR = 8_192;
 
-/**
- * Resolves the invented output cap for a model whose real limit is unknown.
- * A known window keeps half its tokens for input, between the former 8192
- * fallback and the 32768 default, and never exceeds the window itself.
- * Explicit limits never pass through here.
- */
+export function resolveRuntimeContextWindow(model: {
+  contextWindow?: number;
+  contextTokens?: number;
+}): number {
+  return model.contextWindow ?? Math.max(model.contextTokens ?? 0, DEFAULT_CONTEXT_TOKENS);
+}
+
 export function resolveDefaultModelMaxTokens(contextWindow?: number): number {
   if (contextWindow === undefined || !Number.isFinite(contextWindow) || contextWindow <= 0) {
     return DEFAULT_MODEL_MAX_TOKENS;
@@ -28,7 +23,6 @@ export function resolveDefaultModelMaxTokens(contextWindow?: number): number {
   );
 }
 
-/** Builds structural model metadata for a harness that resolves its real model natively. */
 export function createNativeModelOwnedRuntimeModel(params: {
   provider: string;
   modelId: string;

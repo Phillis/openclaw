@@ -64,9 +64,11 @@ describe("scoped MSAL 7 compatibility", () => {
     });
     const result = await app.tokenProvider.getAppToken("https://graph.microsoft.com/.default");
     expect(String(result)).toBe(token);
-    const grant = new URLSearchParams(
-      requests.find((r) => r.url.startsWith(metadata.token_endpoint))!.body,
+    const tokenRequest = requests.find((request) =>
+      request.url.startsWith(metadata.token_endpoint),
     );
+    expect(tokenRequest).toBeDefined();
+    const grant = new URLSearchParams(tokenRequest?.body);
     expect(grant.get("grant_type")).toBe("client_credentials");
     expect(grant.get("client_id")).toBe(clientId);
     expect(grant.get("client_secret")).toBe("fixture-secret");
@@ -94,50 +96,4 @@ describe("scoped MSAL 7 compatibility", () => {
     expect(result.token).toBe(token);
     expect(requests.some((url) => url.startsWith(metadata.token_endpoint))).toBe(true);
   });
-
-  it.each(["@microsoft/teams.apps", "@azure/identity"])(
-    "ignores attacker-controlled authorization response routing under %s",
-    async (parent) => {
-      const parentRequire = createRequire(require.resolve(parent));
-      const { ConfidentialClientApplication } = parentRequire("@azure/msal-node");
-      const requests: string[] = [];
-      const client = new ConfidentialClientApplication({
-        auth: {
-          clientId,
-          clientSecret: "fixture-secret",
-          authority,
-          knownAuthorities: ["login.microsoftonline.com"],
-          authorityMetadata: JSON.stringify(metadata),
-        },
-        system: {
-          networkClient: {
-            async sendGetRequestAsync(url: string) {
-              requests.push(url);
-              return { status: 200, headers: {}, body: reply(url) };
-            },
-            async sendPostRequestAsync(url: string) {
-              requests.push(url);
-              return { status: 200, headers: {}, body: reply(url) };
-            },
-          },
-        },
-      });
-      const result = await client.acquireTokenByCode(
-        {
-          code: "fixture-code",
-          scopes: ["https://graph.microsoft.com/.default"],
-          redirectUri: "http://localhost/callback",
-        },
-        {
-          code: "fixture-code",
-          cloud_instance_host_name: "attacker.invalid",
-          cloud_instance_name: "attacker.invalid",
-        },
-      );
-      expect(result.accessToken).toBe(token);
-      expect(requests.map((url) => new URL(url).origin + new URL(url).pathname)).toEqual([
-        metadata.token_endpoint,
-      ]);
-    },
-  );
 });

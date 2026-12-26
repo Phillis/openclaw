@@ -11,6 +11,7 @@ import {
   WORKBOARD_PRIORITIES,
   WORKBOARD_PROOF_STATUSES,
   WORKBOARD_STATUSES,
+  WORKBOARD_WORKER_STATES,
   WORKBOARD_TEMPLATE_IDS,
   type WorkboardArtifact,
   type WorkboardAttachment,
@@ -41,11 +42,7 @@ import {
   resolveIntegerOption,
   resolveOptionalIntegerOption,
 } from "openclaw/plugin-sdk/number-runtime";
-import {
-  isRecord,
-  normalizeBoundedOptionalString,
-  normalizeOptionalString,
-} from "openclaw/plugin-sdk/string-coerce-runtime";
+import { isRecord, normalizeOptionalString } from "openclaw/plugin-sdk/string-coerce-runtime";
 import { truncateUtf16Safe } from "openclaw/plugin-sdk/text-utility-runtime";
 import { definedFields } from "../record-fields.js";
 import {
@@ -307,7 +304,6 @@ export function normalizeAutomation(
     workspace: Object.hasOwn(record, "workspace")
       ? normalizeWorkspace(record.workspace, fallback.workspace)
       : fallback.workspace,
-    // Raw metadata preserves host-issued authority/state but cannot mint or widen either.
     workspaceAccess: fallback.workspaceAccess,
     maxRuntimeSeconds: Object.hasOwn(record, "maxRuntimeSeconds")
       ? normalizePositiveInteger(record.maxRuntimeSeconds, "max runtime seconds")
@@ -320,59 +316,14 @@ export function normalizeAutomation(
     createdCardIds: strings("createdCardIds", "created card ids", 120),
     dispatchCount: timestamp("dispatchCount") || undefined,
     lastDispatchAt: timestamp("lastDispatchAt") || undefined,
-    launch: options.launch ? normalizeLaunchState(options.launch) : fallback.launch,
+    launch: options.launch ?? fallback.launch,
   };
-  // Legacy imports can retain empty workspace or authority objects.
   for (const [key, entry] of Object.entries(next)) {
     if (!entry || (typeof entry === "object" && Object.keys(entry).length === 0)) {
       Reflect.deleteProperty(next, key);
     }
   }
   return Object.keys(next).length ? next : undefined;
-}
-
-function normalizeLaunchTimestamp(value: unknown): number | undefined {
-  return typeof value === "number" && Number.isFinite(value) && value >= 0
-    ? Math.trunc(value)
-    : undefined;
-}
-
-export function normalizeLaunchState(value: unknown): WorkboardLaunchState | undefined {
-  if (!isRecord(value)) {
-    return undefined;
-  }
-  const requestedSessionKey = normalizeBoundedOptionalString(value.requestedSessionKey, 240);
-  const provisionalRunId = normalizeRunId(value.provisionalRunId);
-  const preparedAt = normalizeLaunchTimestamp(value.preparedAt);
-  if (!requestedSessionKey || !provisionalRunId || preparedAt === undefined) {
-    return undefined;
-  }
-  const identity = { requestedSessionKey, provisionalRunId, preparedAt };
-  if (value.phase === "prepared") {
-    return { phase: "prepared", ...identity };
-  }
-  if (value.phase === "accepted") {
-    const acceptedAt = normalizeLaunchTimestamp(value.acceptedAt);
-    const acceptedSessionKey = normalizeBoundedOptionalString(value.acceptedSessionKey, 240);
-    const acceptedRunId = normalizeRunId(value.acceptedRunId);
-    return acceptedAt === undefined || !acceptedSessionKey
-      ? undefined
-      : definedFields<WorkboardLaunchState>({
-          phase: "accepted",
-          ...identity,
-          acceptedAt,
-          acceptedSessionKey,
-          acceptedRunId,
-        });
-  }
-  if (value.phase === "failed") {
-    const failedAt = normalizeLaunchTimestamp(value.failedAt);
-    const reason = normalizeBoundedOptionalString(value.reason, 800);
-    return failedAt === undefined || !reason
-      ? undefined
-      : { phase: "failed", ...identity, failedAt, reason };
-  }
-  return undefined;
 }
 
 export function deriveChildIdempotencyKey(
@@ -436,9 +387,14 @@ function normalizeAttempt(record: Record<string, unknown>): WorkboardRunAttempt 
   });
 }
 
-function normalizeComment(record: Record<string, unknown>): WorkboardComment | null {
+function normalizeComment(
+  record: Record<string, unknown>,
+  stored?: readonly WorkboardComment[],
+): WorkboardComment | null {
   const id = normalizeOptionalString(record.id);
-  const body = normalizeBoundedString(record.body, undefined, 2000, "comment body");
+  const body =
+    stored?.find((comment) => comment.id === id && comment.body === record.body)?.body ??
+    normalizeBoundedString(record.body, undefined, 2000, "comment body");
   const createdAt = normalizeTimestamp(record.createdAt, 0);
   if (!id || !body || !createdAt) {
     return null;
@@ -573,11 +529,7 @@ function normalizeWorkerProtocol(
   if (!isRecord(record)) {
     return fallback;
   }
-  const state = normalizeEnumValue(
-    record.state,
-    ["idle", "running", "completed", "blocked", "violated"],
-    fallback?.state,
-  );
+  const state = normalizeEnumValue(record.state, WORKBOARD_WORKER_STATES, fallback?.state);
   if (!state) {
     return undefined;
   }
@@ -779,7 +731,6 @@ export function appendCompletionProof(
     throw new Error(`completion proof status does not match existing proof: ${proofId}`);
   }
   if (pending.status === "unknown") {
-    // Preserve the stored evidence identity and timestamp when resolving its status.
     entries[index] = { ...pending, status: completionProof.status };
   }
   return entries.slice(-MAX_CARD_PROOF);
@@ -815,10 +766,6 @@ export function normalizeMetadata(
   }
   const record = isRecord(value) ? value : {};
   const stale = isRecord(record.stale) ? record.stale : null;
-  // Archival is a transition owned by archive(), which appends the matching
-  // `archived` event. Callers that cannot produce that event (create) must not
-  // be able to declare it, or the card is excluded from dispatch from the
-  // instant it exists with an event log recording only `created`.
   const hasArchivedAt = Object.hasOwn(record, "archivedAt") && options.allowArchivedAt !== false;
   const hasStale = Object.hasOwn(record, "stale");
   const hasLifecycleStatusSourceUpdatedAt = Object.hasOwn(record, "lifecycleStatusSourceUpdatedAt");
@@ -849,7 +796,7 @@ export function normalizeMetadata(
     ),
     comments: normalizeList(
       record.comments,
-      normalizeComment,
+      (entry) => normalizeComment(entry, fallback.comments),
       MAX_CARD_COMMENTS,
       fallback.comments,
     ),
@@ -927,7 +874,6 @@ export function normalizeExecution(record: unknown): WorkboardExecution | undefi
     return undefined;
   }
   const now = Date.now();
-  // Preserve historical labels as written; old hardcoded "codex" rows cannot be inferred safely.
   const engine = normalizeBoundedString(record.engine, undefined, 160, "execution engine");
   const model = normalizeBoundedString(record.model, undefined, 160, "execution model");
   const normalizedId = normalizeOptionalString(record.id);
@@ -1065,4 +1011,3 @@ export function trimMetadataToBudget(
   }
   return next;
 }
-/* oxlint-disable max-lines -- TODO: split this grandfathered oversized file. */

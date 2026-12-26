@@ -7,6 +7,7 @@ import {
   decodeUtf8Input,
   Utf8InputError,
   type PluginDoctorStateMigration,
+  type PluginDoctorRecoveryCliRegistrar,
 } from "openclaw/plugin-sdk/runtime-doctor-migrations";
 import { isRecord } from "openclaw/plugin-sdk/string-coerce-runtime";
 import { matrixAccountStateSchemaMigration } from "./src/matrix/account-state-schema-doctor.js";
@@ -29,19 +30,22 @@ import {
 import {
   collectMatrixInboundDedupeSources,
   hasCompletedMatrixInboundDedupeMigration,
-  importNewestInboundDedupeMarkers,
+  importInboundDedupeMarkersToIngress,
+  matrixReplayGuardIngressMigration,
   readLegacyInboundDedupeSqliteSource,
   recordMatrixInboundDedupeMigrationCompletion,
-  reserveMatrixInboundDedupeMigrationCompletion,
   retireLegacyInboundDedupeSqliteRows,
-  verifyMatrixInboundDedupeSourcesRetired,
   type LegacyInboundDedupeMarker,
-  type MatrixInboundDedupeMigrationIo,
 } from "./src/matrix/monitor/inbound-dedupe-migration.js";
 import { walkMatrixStateFiles } from "./src/matrix/state-layout-walk.js";
 import { resolveMatrixCredentialsDir } from "./src/storage-paths.js";
 
 export { normalizeCompatibilityConfig, legacyConfigRules } from "./config-doctor-api.js";
+
+export const registerRecoveryCli: PluginDoctorRecoveryCliRegistrar = async (params) => {
+  const { registerMatrixDoctorCommands } = await import("./src/cli-doctor.js");
+  registerMatrixDoctorCommands(params);
+};
 
 const MATRIX_SYNC_CACHE_FILENAME = "bot-storage.json";
 
@@ -76,7 +80,6 @@ async function collectLegacyMatrixCredentialSources(params: {
   if (files.length === 0) {
     return [];
   }
-  // Empty-state Doctor scans do not need account topology.
   const { requiresExplicitMatrixDefaultAccount, resolveMatrixDefaultOrOnlyAccountId } =
     await import("./src/account-selection.js");
   return files.map((entry) => {
@@ -300,23 +303,15 @@ export const stateMigrations: PluginDoctorStateMigration[] = [
         }
         if (!existing) {
           try {
-            await store.registerIfAbsent(key, credentials);
+            if (!(await store.registerIfAbsent(key, credentials))) {
+              throw new Error("Canonical state appeared during offline import.");
+            }
           } catch (error) {
             warnings.push(
               `Failed importing Matrix credentials for account ${source.accountId}: ${String(error)}; left legacy source in place`,
             );
             continue;
           }
-        }
-        const persisted = normalizeMatrixStoredCredentials(
-          await store.lookup(key),
-          source.accountId,
-        );
-        if (!persisted || JSON.stringify(persisted) !== JSON.stringify(credentials)) {
-          warnings.push(
-            `Failed verifying Matrix credentials for account ${source.accountId}; left legacy source in place`,
-          );
-          continue;
         }
         changes.push(`Migrated Matrix credentials for account ${source.accountId} to SQLite`);
         await archiveSource();
@@ -333,53 +328,45 @@ export const stateMigrations: PluginDoctorStateMigration[] = [
   {
     id: "matrix-inbound-dedupe-to-claimable-dedupe",
     label: "Matrix inbound dedupe markers",
+    sqliteOnly: { family: "state" },
     async detectLegacyState(params) {
       const sources = await collectMatrixInboundDedupeSources(params.stateDir);
-      if (
-        params.config.channels?.matrix === undefined &&
-        sources.status === "complete" &&
-        sources.sqliteRoots.length === 0
-      ) {
+      if (sources.status === "complete" && sources.sqliteRoots.length === 0) {
         return null;
       }
-      return (await hasCompletedMatrixInboundDedupeMigration(params.context, params.env))
-        ? null
-        : { preview: ["Matrix inbound dedupe legacy sources need a one-time migration scan"] };
+      if (await hasCompletedMatrixInboundDedupeMigration(params.context, params.env)) {
+        return null;
+      }
+      const pending = {
+        preview: ["Matrix inbound dedupe legacy sources need a one-time migration scan"],
+      };
+      if (sources.status === "incomplete") {
+        return pending;
+      }
+      for (const storageRootDir of sources.sqliteRoots) {
+        if ((await readLegacyInboundDedupeSqliteSource(storageRootDir)).legacyRowCount > 0) {
+          return pending;
+        }
+      }
+      return null;
     },
     async migrateLegacyState(params) {
       const sources = await collectMatrixInboundDedupeSources(params.stateDir);
-      const io: MatrixInboundDedupeMigrationIo = { context: params.context, env: params.env };
       const changes: string[] = [];
       const warnings: string[] = [];
       if (await hasCompletedMatrixInboundDedupeMigration(params.context, params.env)) {
-        return { changes, warnings };
-      }
-      try {
-        await reserveMatrixInboundDedupeMigrationCompletion(params.context, params.env);
-      } catch (err) {
-        warnings.push(
-          `Failed reserving Matrix inbound dedupe migration completion: ${String(err)}; left legacy sources in place`,
-        );
         return { changes, warnings };
       }
       if (sources.status === "incomplete") {
         warnings.push(...sources.warnings);
       }
 
-      const recordCompletionIfClean = async (verifyRetirement = false) => {
+      const recordCompletionIfClean = async () => {
         if (warnings.length > 0) {
           return;
         }
-        if (verifyRetirement) {
-          warnings.push(...(await verifyMatrixInboundDedupeSourcesRetired(params.stateDir)));
-          if (warnings.length > 0) {
-            return;
-          }
-        }
         try {
           await recordMatrixInboundDedupeMigrationCompletion(params.context, params.env);
-          // Fresh installs scan zero roots; keep the durable receipt silent
-          // there so onboarding doesn't report a migration that touched nothing.
           if (sources.sqliteRoots.length > 0) {
             changes.push(
               `Recorded Matrix inbound dedupe migration completion (${sources.sqliteRoots.length} SQLite roots scanned)`,
@@ -392,8 +379,6 @@ export const stateMigrations: PluginDoctorStateMigration[] = [
         }
       };
 
-      // Gather every marker first so the capacity-aware import keeps the
-      // globally newest ones instead of whichever storage root imports last.
       const gathered: LegacyInboundDedupeMarker[] = [];
       const sqliteRootsToRetire: string[] = [];
       for (const storageRootDir of sources.sqliteRoots) {
@@ -416,9 +401,12 @@ export const stateMigrations: PluginDoctorStateMigration[] = [
       }
 
       try {
-        const result = await importNewestInboundDedupeMarkers({ io, markers: gathered });
+        const result = await importInboundDedupeMarkersToIngress({
+          context: params.context,
+          markers: gathered,
+        });
         changes.push(
-          `Migrated Matrix inbound dedupe markers to the claimable dedupe store (${result.imported} of ${result.total} entries)`,
+          `Migrated Matrix inbound dedupe markers to the durable ingress spool (${result.imported} of ${result.total} entries)`,
         );
       } catch (err) {
         warnings.push(
@@ -427,8 +415,6 @@ export const stateMigrations: PluginDoctorStateMigration[] = [
         return { changes, warnings };
       }
 
-      // Retire the legacy sources only after the import succeeded so a failed
-      // run keeps them for the next doctor attempt.
       for (const storageRootDir of sqliteRootsToRetire) {
         try {
           await retireLegacyInboundDedupeSqliteRows(storageRootDir);
@@ -439,9 +425,10 @@ export const stateMigrations: PluginDoctorStateMigration[] = [
           );
         }
       }
-      await recordCompletionIfClean(true);
+      await recordCompletionIfClean();
       return { changes, warnings };
     },
   },
+  matrixReplayGuardIngressMigration,
   matrixSyncCacheMigration,
 ];

@@ -20,11 +20,12 @@ export type AgentConfig = Omit<
   z.input<typeof AgentEntrySchema>,
   "memory" | "tts" | "sandbox" | "tools"
 > & {
+  /** @deprecated Doctor input only; per-agent checks are ordinary automation jobs. */
+  heartbeat?: Omit<NonNullable<AgentDefaultsConfig["heartbeat"]>, "agentId">;
   memory?: {
     search?: MemorySearchConfig;
   };
   tts?: TtsConfig & { prefsPath?: string };
-  /** Optional per-agent sandbox overrides. */
   sandbox?: AgentSandboxConfig;
   tools?: AgentToolsConfig;
 };
@@ -41,20 +42,9 @@ export type LoopGovernorAlertChannel = {
 export type LoopGovernorConfig = {
   /** Agent ids governed by the loop budget; only non-interactive turns count. */
   agents: string[];
-  /**
-   * Max non-interactive admissions per agent per UTC hour before parking.
-   * Recommended live value for bursty automation agents (e.g. oscar): 40 —
-   * heartbeat beats, supervision nudges, and cron runs no longer share one
-   * 20/hour budget once byKind splits the counters.
-   */
+  /** Max non-interactive admissions per agent per UTC hour before parking. */
   maxTurnsPerHour: number;
-  /**
-   * Optional per-session-kind hourly budgets overriding maxTurnsPerHour.
-   * Keys are session-kind prefixes ("cron", "cron:", "subagent", "subagent:",
-   * "incognito", "incognito:"); kinds without an entry inherit
-   * maxTurnsPerHour. When absent, one shared budget applies to all
-   * non-interactive kinds (today's behavior).
-   */
+  /** Optional per-session-kind hourly budgets overriding maxTurnsPerHour. */
   byKind?: Record<string, number>;
   /** Optional alert delivery target for the once-per-breach-hour notification. */
   alertChannel?: LoopGovernorAlertChannel;
@@ -63,7 +53,6 @@ export type LoopGovernorConfig = {
 export type AgentsConfig = {
   ownership?: "explicit";
   defaults?: AgentDefaultsConfig;
-  entries?: Record<string, AgentEntryConfig>;
   /**
    * Per-agent non-interactive run governor. When present, non-interactive
    * turns (cron:/subagent:/incognito: shapes) for the listed agents are
@@ -71,6 +60,5 @@ export type AgentsConfig = {
    * governed. Absent => feature off.
    */
   loopGovernor?: LoopGovernorConfig;
-  /** Internal non-serialized projection materialized by validation for ID-based runtime code. */
-  list?: AgentConfig[];
+  entries?: Record<string, AgentEntryConfig>;
 };

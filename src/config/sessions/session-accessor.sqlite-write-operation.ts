@@ -1,4 +1,3 @@
-/** Only fixed owner categories enter SQLite writer diagnostics. */
 export type SqliteSessionWriteOperation =
   | "doctor-telegram-general-topic"
   | "session-entry-target.patch"
@@ -41,13 +40,12 @@ export type SqliteSessionWriteOperation =
   | "session.reclamation.prepare"
   | "session.reclamation.retain"
   | "session.reclamation.worker-commit"
-  | "session.restart.recover"
+  | "session.cold.sweep"
   | "session.transcript.batch"
   | "session.transcript.branch"
   | "session.transcript.compact"
   | "session.transcript.event-append"
   | "session.transcript.locked-write"
-  | "session.transcript.truncate"
   | "session.transcript.message-append"
   | "session.transcript.message-rewrite"
   | "session.transcript.replace"

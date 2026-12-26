@@ -127,16 +127,17 @@ plugins must not reconstruct those fields or retain the capability after the
 attempt returns. Calls made after attempt settlement are rejected.
 
 When supplied, `assertNativeSubagentSpawnAllowed()` must run at native spawn
-admission. It rejects ambiguous participant identity; direct the model to
-`sessions_spawn` with the requester's verified `requester_profile.id` as `user`. Bundled native hook admission may return a synchronous
-guard, which the relay rechecks after awaited preparation immediately before allow;
-a returned reason becomes a model-visible refusal.
-The participant check uses existing native model admission, including its default
-optional mode. When native admission is disabled or unavailable, solo Codex turns
-keep native delegation, and another person's input queues as a follow-up when native
-spawn remains available. Threads whose effective policy already disables native
-delegation still permit cross-profile steering.
-If a fallback attempt already includes several people and native spawn remains available without hook admission, Codex refuses the attempt and asks the sender to send the request again as a new message so it runs as its own turn.
+admission. It checks the current incumbent execution's authority. Native delegation
+keeps that execution's requester even after another person steers the turn; it does
+not select a person from the conversation. Bundled native hook admission may return
+a synchronous guard, which the relay rechecks after awaited preparation immediately
+before allow; a returned reason becomes a model-visible refusal.
+
+Native hook availability does not itself restrict collaborative steering. Existing
+model, workspace, cancellation, and source-authority checks still govern native work.
+Explicit participant selection on `sessions_spawn` is separate: it carries the
+selected authenticated requester into a new admission while retaining the parent
+execution as initiator.
 
 Backend handles can declare `supportsCrossProfileSteering: false` when steering
 must stay with the turn owner's operator profile; omitting the field permits
@@ -199,15 +200,32 @@ import type {
 } from "openclaw/plugin-sdk/agent-harness-runtime";
 ```
 
-The older `AgentHarness`,
-`AgentHarnessAttemptParams`, and `EmbeddedRunAttemptParams` names remain
-source-compatible for existing plugins, so the capability field is optional
-in those deprecated parameter types through 2026-10-12. The public
-`AgentHarnessSideQuestionParams` contract has the same compatibility window
-and optional field. Core still supplies
-the capability on every selected attempt. Compatibility is type-level only:
-current harness code must not add a runtime path that operates without the
-host capability.
+The October 12, 2026 compatibility window applied to individual harness types
+and callbacks. Keep using the `agent-harness` and `agent-harness-runtime`
+import paths until a replacement ships and external plugins have migrated.
+Neither path has a removal date.
+
+| Deprecated contract                    | Use instead                                                                              |
+| -------------------------------------- | ---------------------------------------------------------------------------------------- |
+| `AgentHarness`                         | `AgentHarnessV2`                                                                         |
+| `AgentHarnessAttemptParams`            | `AgentHarnessAttemptParamsV2`                                                            |
+| `EmbeddedRunAttemptParams`             | `EmbeddedRunAttemptParamsV2`                                                             |
+| `AgentHarnessSideQuestionParams`       | `AgentHarnessSideQuestionParamsV2`                                                       |
+| `runIsolatedCompletion`                | [`runIsolatedCompletionV2`](/plugins/sdk-agent-harness/registration#isolated-completion) |
+| `AgentHarnessIsolatedCompletionParams` | Derive the V2 input from the callback as shown below.                                    |
+| `sessionFork`                          | `sessionForkV2`. Its `fork` input requires `assertCurrent`.                              |
+
+The old attempt and side-question types allow an omitted `hostCapabilities`.
+Core supplies it on every selected attempt. Keep the host checks in your
+implementation. Derive callback inputs from the harness type to avoid
+importing private parameter types.
+
+```typescript
+import type { AgentHarnessV2 } from "openclaw/plugin-sdk/agent-harness";
+
+type CompletionInput = Parameters<NonNullable<AgentHarnessV2["runIsolatedCompletionV2"]>>[0];
+type ForkInput = Parameters<NonNullable<AgentHarnessV2["sessionForkV2"]>["fork"]>[0];
+```
 
 Compaction implementations use `AgentHarnessCompactParams<2>` (and the private
 native bridge's `AgentHarnessNativeCompactionParams<2>`) with a host-created view
@@ -244,11 +262,14 @@ withholding the tool result. Register cleanup with its `onAcquired` callback;
 keep real cancellation active until cleanup releases it. Set
 `releaseBeforeResultWhenIdle: true` on the acquired resources when ordinary
 operation cleanup must complete before returning a result; accepted tracked
-work still returns its logical result without waiting for admission. This retains resources,
-not permission: queued work must still revalidate its original run, caller,
-expiry, and commit guards. Timeout, abort, and failed outcomes must close their
-operation immediately. Manual automation admission uses the existing per-call
-mutation receipt to join only activation, not the scheduled payload's lifetime.
+work still returns its logical result without waiting for admission. Resource retention
+grants no permission: work must still satisfy its owner's run, caller, expiry,
+and commit guards. Timeout, abort, and failed outcomes must close their operation immediately.
+Manual automation requests require current caller authority through durable enqueue;
+accepted runs launch under the job's scheduled authority and final eligibility checks.
+Their existing per-call mutation receipt joins only activation, not the scheduled
+payload's lifetime. Event ingress retains its claim guard until transfer, and
+on-exit watchers retain their source guard until the exit is consumed.
 
 After the last policy filter, schema quarantine, and native registration
 intersection, call `finalizeAgentToolAvailability(tools, options?)` from
@@ -293,9 +314,10 @@ an automatic approval request.
 
 The configured exec reviewer returns `ask` when no reviewer is configured, on
 provider failures or timeouts, for invalid responses, or for an `allow` response
-whose risk is not low or medium. Detected reviewer-directed prompt injection
-returns `deny` with high risk. Facade loading or reviewer construction errors
-may still reject the promise; an error is never permission to execute.
+whose risk is not low or medium. When the model detects a prompt-injection
+attempt aimed at the reviewer, it returns `deny` with high risk. Facade loading
+or reviewer construction errors can still reject the promise. A rejected promise
+leaves the request undecided. Never execute on error.
 
 ## Sandbox subprocess cleanup
 

@@ -1,12 +1,20 @@
 #!/usr/bin/env node
 
-// Rejects changelog thanks entries that credit bots or internal handles.
 import fs from "node:fs";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
+import { listDirectoryTreeStrictSync } from "../src/infra/directory-walk.ts";
+import { normalizeChangedPath } from "./lib/changed-path-facts.mjs";
 import { isReleaseChangelogPath } from "./lib/release-changelog.mjs";
 
-const FORBIDDEN_INTERNAL_THANKS_HANDLES = new Set(["codex", "openclaw", "tideclaw-bot"]);
+const FORBIDDEN_INTERNAL_THANKS_HANDLES = new Set([
+  "claude",
+  "codex",
+  "hugin-bot",
+  "openclaw",
+  "roboclaw-bot",
+  "steipete-oai",
+  "tideclaw-bot",
+]);
 const CHANGELOG_THANKS_REQUIRE_HUMAN_CREDIT_HANDLES = new Set([
   "clawsweeper",
   "openclaw-clawsweeper",
@@ -14,10 +22,11 @@ const CHANGELOG_THANKS_REQUIRE_HUMAN_CREDIT_HANDLES = new Set([
 
 const THANKS_PATTERN = /\bThanks\b/iu;
 const THANKED_HANDLE_PATTERN = /@([-_/A-Za-z0-9]+(?:\[bot\])?)/giu;
-export function isForbiddenChangelogThanksHandle(handle: string) {
+type ThanksOptions = { docsMirror?: boolean };
+
+export function isForbiddenChangelogThanksHandle(handle: string, _options: ThanksOptions = {}) {
   const normalized = handle.toLowerCase();
   if (normalized === "" || normalized === "null") {
-    // Empty/null input is not a GitHub handle, but the shell query path may pass it through.
     return true;
   }
   return (
@@ -35,7 +44,7 @@ export function requiresExplicitHumanChangelogThanks(handle: string) {
   );
 }
 
-export function findForbiddenChangelogThanks(content: string) {
+export function findForbiddenChangelogThanks(content: string, options: ThanksOptions = {}) {
   return content
     .split(/\r?\n/u)
     .map((text, index) => {
@@ -43,12 +52,10 @@ export function findForbiddenChangelogThanks(content: string) {
       if (thanksStart < 0) {
         return null;
       }
-      // Author credit may precede a Thanks clause. Only classify handles that
-      // the line actually thanks.
       const thanksText = text.slice(thanksStart);
       for (const match of thanksText.matchAll(THANKED_HANDLE_PATTERN)) {
         const handle = match[1];
-        if (handle && isForbiddenChangelogThanksHandle(handle)) {
+        if (handle && isForbiddenChangelogThanksHandle(handle, options)) {
           return { line: index + 1, handle: handle.toLowerCase(), text };
         }
       }
@@ -58,10 +65,8 @@ export function findForbiddenChangelogThanks(content: string) {
 }
 
 export const CHANGELOG_ATTRIBUTION_NEXT_STEP =
-  "Use verified human GitHub credits, including maintainers, and exclude automation accounts.";
+  "Use verified human GitHub credits, including human maintainers; never thank bots.";
 
-// Shared by pnpm check (working tree) and the release dispatch gate (candidate SHA),
-// so initial notes, frozen records, and docs mirrors apply the same human-credit policy.
 export function findChangelogAttributionViolations(
   files: Iterable<{ path: string; content: string }>,
 ) {
@@ -91,8 +96,8 @@ export async function main(argv = process.argv.slice(2)) {
   const root = path.dirname(absolutePath);
   const artifacts = path.join(root, "CHANGELOG");
   if (path.basename(absolutePath) === "CHANGELOG.md" && fs.existsSync(artifacts)) {
-    for (const entry of fs.readdirSync(artifacts, { recursive: true, encoding: "utf8" })) {
-      const relative = `CHANGELOG/${entry}`;
+    for (const { relativePath: entry } of listDirectoryTreeStrictSync(artifacts)) {
+      const relative = normalizeChangedPath(path.join("CHANGELOG", entry));
       if (isReleaseChangelogPath(relative)) {
         paths.push(path.join(root, relative));
       }
@@ -100,7 +105,7 @@ export async function main(argv = process.argv.slice(2)) {
   }
   const violations = findChangelogAttributionViolations(
     paths.map((file) => ({
-      path: path.relative(process.cwd(), file),
+      path: normalizeChangedPath(path.relative(process.cwd(), file)),
       content: fs.readFileSync(file, "utf8"),
     })),
   );
@@ -114,7 +119,7 @@ export async function main(argv = process.argv.slice(2)) {
   }
 }
 
-if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+if (import.meta.main) {
   main().catch((error: unknown) => {
     console.error(error);
     process.exit(1);

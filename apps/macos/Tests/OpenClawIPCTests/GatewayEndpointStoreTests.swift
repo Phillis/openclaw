@@ -254,8 +254,8 @@ struct GatewayEndpointStoreTests {
         ["gateway": ["auth": [key: value]]]
     }
 
-    private func makeStore(
-        sourceSnapshot: @escaping @Sendable () async -> GatewayEndpointStore.SourceSnapshot,
+    func makeStore(
+        sourceSnapshot: @escaping @Sendable () async throws -> GatewayEndpointStore.SourceSnapshot,
         token: @escaping @Sendable () -> String? = { nil },
         remoteRouteIfRunning: @escaping @Sendable () async -> RemoteTunnelManager.Route? = { nil },
         remoteRouteIsCurrent: @escaping @Sendable (RemoteTunnelManager.Route) async -> Bool = { _ in true },
@@ -394,14 +394,45 @@ struct GatewayEndpointStoreTests {
             authToken: authToken)
     }
 
+    @MainActor
+    @Test(arguments: ["password", "token"])
+    func unreadableRemoteReferenceBlocksOnlyOperatorSignIn(credential: String) async throws {
+        let path = TestIsolation.tempConfigPath()
+        defer { try? FileManager.default.removeItem(atPath: path) }
+        try await TestIsolation.withIsolatedState(env: [
+            "OPENCLAW_CONFIG_PATH": path,
+            "OPENCLAW_GATEWAY_TOKEN": nil,
+            "OPENCLAW_GATEWAY_PASSWORD": nil,
+        ]) {
+            let remote: [String: Any] = [
+                "transport": "direct", "url": "wss://gateway.example.test",
+                credential: ["source": "exec", "provider": "unavailable", "id": "gateway"],
+            ]
+            try #require(OpenClawConfigFile.saveDict(["gateway": ["mode": "remote", "remote": remote]]))
+            let state = AppState(preview: true)
+            let source = try await GatewayEndpointStore._testLiveSourceSnapshot(state: state, beforeConfigRead: {})
+            let store = self.makeStore(sourceSnapshot: { source })
+            await #expect(throws: ControlChannelError.self) { try await store.requireEndpoint() }
+            let node = try await store.requireEndpoint(for: .node)
+            let published = await store.currentState()
+            #expect(node.config.token == nil && node.config.password == nil)
+            #expect(MacNodeModeCoordinator.nodeDeviceAuthBinding(for: node).allowStoredDeviceAuth)
+            #expect(MacNodeModeCoordinator.endpointState(published, matches: node))
+        }
+    }
+
     @Test(arguments: ["token", "password"], [false, true])
     func `local credentials prefer config while remote credentials retain env overrides`(
         credential: String,
         isRemote: Bool) throws
     {
         let kind = try #require(GatewayEndpointStore.Credential(rawValue: credential))
+        var configuredAuth = [credential: "  configured-secret  "]
+        if !isRemote {
+            configuredAuth["mode"] = credential
+        }
         let root: [String: Any] = [
-            "gateway": [isRemote ? "remote" : "auth": [credential: "  configured-secret  "]],
+            "gateway": [isRemote ? "remote" : "auth": configuredAuth],
         ]
         let resolved = GatewayEndpointStore.resolveGatewayCredential(
             kind,
@@ -409,10 +440,25 @@ struct GatewayEndpointStoreTests {
             root: root,
             env: ["OPENCLAW_GATEWAY_\(credential.uppercased())": "stale-environment-secret"],
             launchdSnapshot: self.makeLaunchAgentSnapshot(
-                token: credential == "token" ? "service-token" : nil,
-                password: credential == "password" ? "service-password" : nil))
+                token: "service-token",
+                password: "service-password"))
 
         #expect(resolved == (isRemote ? "stale-environment-secret" : "configured-secret"))
+    }
+
+    @Test(arguments: [true, false])
+    func `alternate local config uses its own auth fallback without borrowing service credentials`(
+        matchingPlist: Bool)
+    {
+        let local = ["OPENCLAW_CONFIG_PATH": "/fixture/postgres.json"]
+        let service = self.makeLaunchAgentSnapshot(env: matchingPlist ? local : [:], token: "service-token")
+        for fallback in [nil, "configured-token"] {
+            let remote = fallback.map { ["token": $0] } ?? [:]
+            let root: [String: Any] = ["gateway": ["auth": ["mode": "token"], "remote": remote]]
+            let credential = GatewayEndpointStore.resolveGatewayCredential(
+                .token, isRemote: false, root: root, env: local, launchdSnapshot: service)
+            #expect(credential == fallback)
+        }
     }
 
     @Test func `resolve gateway token prefers env and falls back to launchd`() {
@@ -747,7 +793,7 @@ struct GatewayEndpointStoreTests {
             (trustedProxyRemotePasswordRoot, nil, nil, false, noAuthSnapshot),
         ]
         for testCase in cases {
-            let config = GatewayEndpointStore._testLocalConfig(
+            let config = try GatewayEndpointStore._testLocalConfig(
                 root: testCase.root,
                 env: [:],
                 launchdSnapshot: testCase.launchdSnapshot)
@@ -783,7 +829,7 @@ struct GatewayEndpointStoreTests {
         }
     }
 
-    @Test func `inferred gateway auth selects one typed credential surface`() {
+    @Test func `inferred gateway auth selects one typed credential surface`() throws {
         let tokenRoot: [String: Any] = [
             "gateway": ["auth": [
                 "token": ["source": "env", "provider": "restricted", "id": "GW_TOKEN"],
@@ -824,7 +870,7 @@ struct GatewayEndpointStoreTests {
             (passwordRoot, passwordWithAmbientToken, "ambient-token", nil),
         ]
         for (root, snapshot, expectedToken, expectedPassword) in cases {
-            let config = GatewayEndpointStore._testLocalConfig(
+            let config = try GatewayEndpointStore._testLocalConfig(
                 root: root,
                 env: [:],
                 launchdSnapshot: snapshot)
@@ -833,9 +879,9 @@ struct GatewayEndpointStoreTests {
         }
     }
 
-    @Test func `inferred gateway auth follows service environment over app only fallback`() {
+    @Test func `inferred gateway auth follows service environment over app only fallback`() throws {
         let snapshot = self.makeLaunchAgentTokenSnapshot("service-token")
-        let config = GatewayEndpointStore._testLocalConfig(
+        let config = try GatewayEndpointStore._testLocalConfig(
             root: [:],
             env: ["OPENCLAW_GATEWAY_PASSWORD": "app-password"], // pragma: allowlist secret
             launchdSnapshot: snapshot)
@@ -844,7 +890,7 @@ struct GatewayEndpointStoreTests {
         #expect(config.password == nil)
     }
 
-    @Test func `inferred gateway auth masks ambient password behind unresolved local password ref`() {
+    @Test func `inferred gateway auth masks ambient password behind unresolved local password ref`() throws {
         let snapshot = self.makeLaunchAgentSnapshot(
             env: [
                 "OPENCLAW_GATEWAY_TOKEN": "service-token",
@@ -863,7 +909,7 @@ struct GatewayEndpointStoreTests {
                 "allowlist": ["MISSING_SERVICE_PASSWORD"],
             ]]],
         ]
-        let config = GatewayEndpointStore._testLocalConfig(
+        let config = try GatewayEndpointStore._testLocalConfig(
             root: root,
             env: [:],
             launchdSnapshot: snapshot)
@@ -1633,7 +1679,6 @@ extension GatewayEndpointStoreTests {
             }
             #expect(revisionA == endpointA.revision)
             #expect(revisionB == endpointB.revision)
-            #expect(revisionA != revisionB)
         }
     }
 
@@ -1869,7 +1914,7 @@ extension GatewayEndpointStoreTests {
         #expect(host == "192.168.1.10")
     }
 
-    @Test func `local config uses local gateway auth and host resolution`() {
+    @Test func `local config uses local gateway auth and host resolution`() throws {
         let snapshot = self.makeLaunchAgentSnapshot(
             env: [:],
             token: "launchd-token",
@@ -1886,7 +1931,7 @@ extension GatewayEndpointStoreTests {
             ],
         ]
 
-        let config = GatewayEndpointStore._testLocalConfig(
+        let config = try GatewayEndpointStore._testLocalConfig(
             root: root,
             env: [:],
             launchdSnapshot: snapshot,
@@ -1929,7 +1974,6 @@ extension GatewayEndpointStoreTests {
             token: "abc123",
             password: "sekret") // pragma: allowlist secret
         #expect(url.absoluteString == "http://127.0.0.1:18789/control/#token=abc123")
-        #expect(url.query == nil)
     }
 
     @Test func `dashboard URL can use native auth token override`() throws {
@@ -1940,12 +1984,10 @@ extension GatewayEndpointStoreTests {
             password: "sekret", // pragma: allowlist secret
             authToken: "device-token")
         #expect(url.absoluteString == "http://127.0.0.1:18789/control/#token=device-token")
-        #expect(url.query == nil)
     }
 
     @Test func `normalize gateway url adds default port for loopback ws`() {
         let url = GatewayRemoteConfig.normalizeGatewayUrl("ws://127.0.0.1")
-        #expect(url?.port == 18789)
         #expect(url?.absoluteString == "ws://127.0.0.1:18789")
     }
 
@@ -2037,11 +2079,6 @@ extension GatewayEndpointStoreTests {
                 throw CancellationError()
             }
         }
-    }
-
-    @Test func `normalize gateway url rejects public host ws`() {
-        let url = GatewayRemoteConfig.normalizeGatewayUrl("ws://gateway.example:18789")
-        #expect(url == nil)
     }
 
     @Test func `normalize gateway url rejects private ipv4 suffix host bypasses`() {

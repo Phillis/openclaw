@@ -45,8 +45,6 @@ import {
 import * as processSnapshot from "./transport-process-snapshot.js";
 import { CODEX_APP_SERVER_VERSION } from "./version.js";
 
-// The deliberately retired root cannot report reaping its detached descendants.
-// Observe those foreign PIDs only until the owning test is aborted.
 async function waitForTaskOwnedProcessExit(pid: number, signal: AbortSignal): Promise<void> {
   try {
     while (isPidAlive(pid)) {
@@ -71,7 +69,6 @@ async function stopTaskOwnedProcess(pid: number, signal: AbortSignal): Promise<v
 function runOneShot(
   client: CodexAppServerClient,
   abortSignal?: AbortSignal,
-  onExecutionPhase?: ReturnType<typeof createParams>["onExecutionPhase"],
   forceSharedClient = false,
 ) {
   vi.spyOn(CodexAppServerClient, "start").mockResolvedValueOnce(client);
@@ -79,7 +76,6 @@ function runOneShot(
   setRuntimeConfigSnapshot(params.config ?? {});
   params.oneShotCliRun = true;
   params.cleanupBundleMcpOnRunEnd = true;
-  params.onExecutionPhase = onExecutionPhase;
   if (abortSignal) {
     params.abortSignal = abortSignal;
   }
@@ -91,6 +87,49 @@ function runOneShot(
 
 setupRunAttemptTestHooks();
 
+const responses = () => ({
+  initialize: { userAgent: `openclaw/${CODEX_APP_SERVER_VERSION} (macOS; test)` },
+  "thread/start": threadStartResult(),
+  "turn/start": turnStartResult(),
+});
+
+function respondingHarness(results: Record<string, unknown> = responses()) {
+  return createInferenceReadyClientHarness({
+    onWrite: (line, send) => {
+      const request = JSON.parse(line) as { id?: number; method: string };
+      if (request.id !== undefined) {
+        send({ id: request.id, result: results[request.method] ?? {} });
+      }
+    },
+  });
+}
+
+function completeTurn(harness: ReturnType<typeof createInferenceReadyClientHarness>) {
+  harness.send({
+    method: "turn/completed",
+    params: { threadId: "thread-1", turn: { id: "turn-1", status: "completed", items: [] } },
+  });
+}
+
+async function replyTo(
+  harness: ReturnType<typeof createInferenceReadyClientHarness>,
+  method: string,
+  result: unknown,
+) {
+  const request = await waitForHarnessRequest(harness, method);
+  harness.send({ id: request.id, result });
+}
+
+function expectSuccessfulRun(result: Awaited<ReturnType<typeof runCodexAppServerAttempt>>) {
+  expect(readAttemptTerminal(result)).toMatchObject({ aborted: false, timedOut: false });
+}
+
+function expectReleaseWarning(warning: unknown) {
+  expect(warning).toHaveBeenCalledWith(
+    expect.stringMatching(/agent cleanup failed:.*step=codex-shared-client-release/),
+  );
+}
+
 describe("Codex one-shot cleanup receipts", () => {
   beforeEach(() => {
     resetSharedCodexAppServerClientForTests();
@@ -101,22 +140,39 @@ describe("Codex one-shot cleanup receipts", () => {
     clearRuntimeConfigSnapshot();
   });
 
+  it("reuses the shared process across background turns that release their MCP resources", async () => {
+    const harness = respondingHarness();
+    const start = vi.spyOn(CodexAppServerClient, "start").mockResolvedValue(harness.client);
+    for (let index = 0; index < 2; index++) {
+      const params = createParams(
+        path.join(tempDir, `background-${index}.jsonl`),
+        path.join(tempDir, "workspace"),
+      );
+      params.cleanupBundleMcpOnRunEnd = true;
+      setRuntimeConfigSnapshot(params.config ?? {});
+      const run = runCodexAppServerAttempt(params, {
+        bindingStore: testCodexAppServerBindingStore,
+      });
+      try {
+        await run.waitForTurnAccepted();
+        completeTurn(harness);
+        expectSuccessfulRun(await run);
+        expect(harness.client.getCloseError()).toBeUndefined();
+      } finally {
+        await run.catch(() => undefined);
+      }
+    }
+    expect(start).toHaveBeenCalledOnce();
+    expect(
+      harness.writes.filter((line) => JSON.parse(line).method === "thread/unsubscribe"),
+    ).toHaveLength(2);
+  });
+
   it("uses host-owned tools for strict one-shot Codex runs", async () => {
-    const responses: Record<string, unknown> = {
-      initialize: { userAgent: `openclaw/${CODEX_APP_SERVER_VERSION} (macOS; test)` },
-      "config/read": { config: {}, layers: [] },
+    const harness = respondingHarness({
+      ...responses(),
       "configRequirements/read": { requirements: null },
-      "thread/start": threadStartResult(),
-      "turn/start": turnStartResult(),
       "thread/backgroundTerminals/list": { data: [], nextCursor: null },
-    };
-    const harness = createInferenceReadyClientHarness({
-      onWrite: (line, send) => {
-        const request = JSON.parse(line) as { id?: number; method: string };
-        if (request.id !== undefined) {
-          send({ id: request.id, result: responses[request.method] ?? {} });
-        }
-      },
     });
     const params = createParams(
       path.join(tempDir, "session.jsonl"),
@@ -127,25 +183,16 @@ describe("Codex one-shot cleanup receipts", () => {
     params.disableTools = false;
     params.runtimePlan = createCodexRuntimePlanFixture();
     setCodexTestModelSupportsTools(params, true);
-    setCodexTestToolFactory(params, () => [
-      createRuntimeDynamicTool("exec"),
-      createRuntimeDynamicTool("process"),
-      createRuntimeDynamicTool("message"),
-    ]);
+    setCodexTestToolFactory(params, () =>
+      ["exec", "process", "message"].map(createRuntimeDynamicTool),
+    );
     setRuntimeConfigSnapshot({});
     vi.spyOn(CodexAppServerClient, "start").mockResolvedValueOnce(harness.client);
     const run = runCodexAppServerAttempt(params, { bindingStore: testCodexAppServerBindingStore });
     try {
-      // Cold startup can outlast the 5s request poll; the auto-responding harness
-      // has recorded thread/start once the turn is accepted.
       await run.waitForTurnAccepted();
       const start = await waitForHarnessRequest(harness, "thread/start");
-      expect(start.params).toMatchObject({
-        config: {
-          "features.shell_tool": false,
-          "features.code_mode": false,
-        },
-      });
+      expect(start.params).toMatchObject({ config: { "features.code_mode": false } });
       const { dynamicTools } = start.params as { dynamicTools: CodexDynamicToolSpec[] };
       expect(
         flattenCodexDynamicToolFunctions(dynamicTools)
@@ -153,11 +200,8 @@ describe("Codex one-shot cleanup receipts", () => {
           .toSorted(),
       ).toEqual(["exec", "message", "process"]);
       await waitForHarnessRequest(harness, "turn/start");
-      harness.send({
-        method: "turn/completed",
-        params: { threadId: "thread-1", turn: { id: "turn-1", status: "completed", items: [] } },
-      });
-      expect(readAttemptTerminal(await run)).toMatchObject({ aborted: false, timedOut: false });
+      completeTurn(harness);
+      expectSuccessfulRun(await run);
     } finally {
       harness.client.close();
       await run.catch(() => undefined);
@@ -167,15 +211,9 @@ describe("Codex one-shot cleanup receipts", () => {
   it.each(["completed", "cancelled"] as const)(
     "preserves a %s one-shot outcome while native terminal cleanup remains uncertain",
     async (completion) => {
-      // Cold startup must not consume the unrelated attempt deadline in this cleanup fixture.
       vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
-      const turnAccepted = Promise.withResolvers<void>();
       let terminalTerminated = false;
-      const results: Record<string, unknown> = {
-        initialize: { userAgent: `openclaw/${CODEX_APP_SERVER_VERSION} (macOS; test)` },
-        "thread/start": threadStartResult(),
-        "turn/start": turnStartResult(),
-      };
+      const results: Record<string, unknown> = responses();
       const harness = createInferenceReadyClientHarness({
         onWrite: (line, send) => {
           const request = JSON.parse(line) as { id?: number; method: string };
@@ -203,30 +241,15 @@ describe("Codex one-shot cleanup receipts", () => {
       });
       const warning = vi.spyOn(embeddedAgentLog, "warn");
       const abort = new AbortController();
-      const run = runOneShot(harness.client, abort.signal, ({ phase }) => {
-        if (phase === "turn_accepted") {
-          turnAccepted.resolve();
-        }
-      });
+      const run = runOneShot(harness.client, abort.signal);
       try {
-        await Promise.race([
-          turnAccepted.promise,
-          run.then(() => {
-            throw new Error("One-shot fixture attempt ended before turn acceptance");
-          }),
-        ]);
+        await run.waitForTurnAccepted();
         if (completion === "cancelled") {
           abort.abort("cancelled");
           expect(readAttemptTerminal(await run)).toMatchObject({ aborted: true, timedOut: false });
         } else {
-          harness.send({
-            method: "turn/completed",
-            params: {
-              threadId: "thread-1",
-              turn: { id: "turn-1", status: "completed", items: [] },
-            },
-          });
-          expect(readAttemptTerminal(await run)).toMatchObject({ aborted: false, timedOut: false });
+          completeTurn(harness);
+          expectSuccessfulRun(await run);
         }
         expect(terminalTerminated).toBe(true);
         const step =
@@ -245,33 +268,20 @@ describe("Codex one-shot cleanup receipts", () => {
       const harness = createInferenceReadyClientHarness();
       const warning = vi.spyOn(embeddedAgentLog, "warn");
       let releasePeer: (() => void) | undefined;
-      const run = runOneShot(harness.client, undefined, undefined, true);
+      const run = runOneShot(harness.client, undefined, true);
       try {
-        const initialize = await waitForHarnessRequest(harness, "initialize");
-        harness.send({
-          id: initialize.id,
-          result: { userAgent: `openclaw/${CODEX_APP_SERVER_VERSION} (macOS; test)` },
-        });
-        const thread = await waitForHarnessRequest(harness, "thread/start");
-        harness.send({ id: thread.id, result: threadStartResult() });
-        const turn = await waitForHarnessRequest(harness, "turn/start");
-        harness.send({ id: turn.id, result: turnStartResult() });
+        for (const [method, result] of Object.entries(responses())) {
+          await replyTo(harness, method, result);
+        }
         releasePeer = retainSharedCodexAppServerClientIfCurrent(harness.client);
         if (reason === "missing entry") {
           retireSharedCodexAppServerClientIfCurrent(harness.client);
         }
-        harness.send({
-          method: "turn/completed",
-          params: { threadId: "thread-1", turn: { id: "turn-1", status: "completed", items: [] } },
-        });
-        const terminals = await waitForHarnessRequest(harness, "thread/backgroundTerminals/list");
-        harness.send({ id: terminals.id, result: { data: [], nextCursor: null } });
-        const unsubscribe = await waitForHarnessRequest(harness, "thread/unsubscribe");
-        harness.send({ id: unsubscribe.id, result: {} });
-        expect(readAttemptTerminal(await run)).toMatchObject({ aborted: false, timedOut: false });
-        expect(warning).toHaveBeenCalledWith(
-          expect.stringMatching(/agent cleanup failed:.*step=codex-shared-client-release/),
-        );
+        completeTurn(harness);
+        await replyTo(harness, "thread/backgroundTerminals/list", { data: [], nextCursor: null });
+        await replyTo(harness, "thread/unsubscribe", {});
+        expectSuccessfulRun(await run);
+        expectReleaseWarning(warning);
         const requestStart = harness.writes.length;
         const peerRead = harness.client.request("thread/read", {
           threadId: "thread-peer",
@@ -291,7 +301,7 @@ describe("Codex one-shot cleanup receipts", () => {
 
   it
     .skipIf(process.platform === "win32")
-    .for(["confirmed", "delayed-confirmed", "unknown", "forced", "signalled", "retired-command"])(
+    .for(["confirmed", "unknown", "forced", "signalled", "retired-command"])(
     "records one-shot cleanup accurately after %s app-server shutdown",
     async (shutdown, { signal }) => {
       const rootPath = path.join(tempDir, "cleanup-root.mjs");
@@ -320,11 +330,9 @@ const descendant = spawn(process.execPath, ${shutdown === "retired-command" ? `[
 ${shutdown === "retired-command" ? 'await new Promise(resolve => descendant.once("exit", resolve));' : "writeFileSync(descendantPidPath, String(descendant.pid));"}
 descendant.unref();
 const results = ${JSON.stringify({
-          initialize: { userAgent: `openclaw/${CODEX_APP_SERVER_VERSION} (macOS; test)` },
+          ...responses(),
           ...createCodexInferenceReadResponses(),
           "configRequirements/read": { requirements: null },
-          "thread/start": threadStartResult(),
-          "turn/start": turnStartResult(),
           "thread/backgroundTerminals/list": { data: [], nextCursor: null },
         })};
 const send = (message) => process.stdout.write(JSON.stringify(message) + "\\n");
@@ -345,9 +353,7 @@ process.stdin.on("end", () => ${
             ? "setInterval(() => {}, 1_000)"
             : shutdown === "signalled"
               ? 'process.kill(process.pid, "SIGKILL")'
-              : shutdown === "delayed-confirmed"
-                ? "setTimeout(() => process.exit(0), 500)"
-                : "process.exit(0)"
+              : "process.exit(0)"
         });
 `,
       );
@@ -356,7 +362,7 @@ process.stdin.on("end", () => ${
         stdio: ["pipe", "pipe", "pipe"],
       });
       const exited = once(child, "exit");
-      const client = CodexAppServerClient.fromTransportForTests(child);
+      const client = CodexAppServerClient.fromTransport(child);
       if (shutdown === "unknown") {
         vi.spyOn(processSnapshot, "readCodexAppServerProcessSnapshot").mockRejectedValue(
           new processSnapshot.ProcessInspectionError("unavailable"),
@@ -387,10 +393,7 @@ process.stdin.on("end", () => ${
           signal,
         );
         client.notify("test/complete");
-        expect(readAttemptTerminal(await withinTest(run, signal))).toMatchObject({
-          aborted: false,
-          timedOut: false,
-        });
+        expectSuccessfulRun(await withinTest(run, signal));
         await withinTest(exited, signal);
         const descendantPid = Number(await fs.readFile(descendantPidPath, "utf8"));
         const signalled = shutdown === "forced" || shutdown === "signalled";
@@ -405,11 +408,11 @@ process.stdin.on("end", () => ${
           expect(warning).toHaveBeenCalledWith(
             "Codex app-server required forced shutdown; process cleanup confirmed",
           );
-          expect(warning).not.toHaveBeenCalledWith(expect.stringMatching(/agent cleanup failed:/));
-        } else {
-          expect(warning).toHaveBeenCalledWith(
-            expect.stringMatching(/agent cleanup failed:.*step=codex-shared-client-release/),
+          expect(warning).not.toHaveBeenCalledWith(
+            expect.stringMatching(/agent cleanup (?:failed|timed out):/),
           );
+        } else {
+          expectReleaseWarning(warning);
         }
       } finally {
         removeTurnStartedHandler();

@@ -1,4 +1,3 @@
-// Preserve registry fixture setup before modules that consume it.
 // oxfmt-ignore
 import { useSubagentControlFixture } from "../../agents/subagents/registry/subagent-control.test-support.js";
 import path from "node:path";
@@ -18,8 +17,8 @@ import {
   createMinimalRunAgentTurnParams,
   setupAgentRunnerExecutionTestState,
 } from "./agent-runner-execution.test-support.js";
-import { createReplyRestartRecoveryClaimController } from "./restart-recovery-claim.js";
-import { createMockReplyOperation, createMockTypingController } from "./test-helpers.js";
+import { createReplyActorFixture } from "./reply-actor.test-support.js";
+import { createReplyInputAdmission } from "./reply-input-admission.js";
 
 const fixture = useSubagentControlFixture();
 const state = await setupAgentRunnerExecutionTestState();
@@ -37,19 +36,6 @@ it("settles a reply visibly when the reactivation cohort changes before replacem
   const recorder = createUserTurnTranscriptRecorder({
     input: { text: "Continue the completed task", idempotencyKey: "reply-followup:user" },
     target: { ...target, sessionEntry: entry },
-  });
-  const admission = createReplyRestartRecoveryClaimController({
-    ...target,
-    acquireSessionActor: async () => undefined,
-    admissionRunId: "reply-followup",
-    lifecycleGeneration: undefined,
-    getEntry: () => entry,
-    getSessionId: () => target.sessionId,
-    setEntry: (next) => {
-      entry = next;
-    },
-    isRestartAbort: () => false,
-    resolveDeliveryContext: () => undefined,
   });
   await registerSubagentRun({
     runId: "completed-task",
@@ -79,7 +65,6 @@ it("settles a reply visibly when the reactivation cohort changes before replacem
   vi.spyOn(persistence, "mutateSubagentRuns").mockImplementation(async (ids, plan, options) => {
     if (ids.includes("reply-followup") && !changedCohort) {
       changedCohort = true;
-      // A concurrent publisher extends the frozen batch after replacement selected its rows.
       await mutate(["completed-task"], (rows) => ({
         value: undefined,
         postimages: new Map([
@@ -99,15 +84,29 @@ it("settles a reply visibly when the reactivation cohort changes before replacem
     }
     return mutate(ids, plan, options);
   });
-  const { replyOperation, failMock } = createMockReplyOperation({
-    key: sessionKey,
+  await using actor = createReplyActorFixture({
+    ...target,
+    getSessionId: () => target.sessionId,
+  });
+  const { operation: replyOperation } = await actor.bind();
+  const failMock = vi.spyOn(replyOperation, "fail");
+  const followupRun = createFollowupRun({
+    config: getRuntimeConfig(),
+    sessionKey,
     sessionId: target.sessionId,
   });
-  const followupRun = createFollowupRun();
-  followupRun.run.config = getRuntimeConfig();
-  followupRun.run.sessionKey = sessionKey;
-  followupRun.run.sessionId = target.sessionId;
   followupRun.userTurnTranscriptRecorder = recorder;
+  const admission = createReplyInputAdmission({
+    followupRun,
+    replyOperation,
+    runId: "reply-followup",
+    sessionKey,
+    storePath: target.storePath,
+    sourceTurnId: "reply-followup",
+    setEntry: (next) => {
+      entry = next;
+    },
+  });
   const result = await executePreparedReplyAgentRun({
     ...createMinimalRunAgentTurnParams({
       followupRun,
@@ -124,24 +123,13 @@ it("settles a reply visibly when the reactivation cohort changes before replacem
     queueKey: sessionKey,
     resolvedQueue: { mode: "followup" },
     shouldInjectGroupIntro: false,
+    preflightCompactionApplied: false,
     replyMediaContext: { normalizePayload: async (payload) => payload },
     replyRouteThreadId: undefined,
     replyToChannel: "webchat",
     replyToMode: "off",
-    typing: createMockTypingController(),
     typingMode: "never",
     getActiveSessionEntry: () => entry,
-    setActiveSessionEntry: (next) => {
-      if (next) {
-        entry = next;
-      }
-    },
-    applyReplyToMode: (payload) => payload,
-    sendDirectCompactionNotice: undefined,
-    shouldEmitToolOutput: () => false,
-    shouldEmitToolResult: () => false,
-    turnAdoptionLifecycle: undefined,
-    isRestartRecoveryArmed: admission.isArmed,
     onCompactionNoticePayload: () => {},
     resolveVisibleReplyDelivery: async () => false,
     returnWithQueuedFollowupDrain: (value) => value,
@@ -151,7 +139,7 @@ it("settles a reply visibly when the reactivation cohort changes before replacem
   });
 
   expect(changedCohort).toBe(true);
-  expect(result).toMatchObject({ text: expect.stringContaining("couldn't finish this request") });
+  expect(result).toMatchObject({ text: "OpenClaw couldn’t finish this reply." });
   if (!result || Array.isArray(result)) {
     throw new Error("Expected one visible continuation failure");
   }

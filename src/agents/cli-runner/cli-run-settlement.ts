@@ -1,8 +1,17 @@
-import { setReplyPayloadMetadata, type ReplyPayload } from "../../auto-reply/reply-payload.js";
-import { SILENT_REPLY_TOKEN } from "../../auto-reply/tokens.js";
+import { setReplyPayloadMetadata } from "../../auto-reply/reply-payload.js";
 import type { CliSessionBinding } from "../../config/sessions.js";
 import { formatErrorMessage } from "../../infra/errors.js";
 import { createSubsystemLogger } from "../../logging/subsystem.js";
+import { resolveCompatibleCyberAccessProgram } from "../../shared/model-access-program.js";
+import { isInternalMessageChannel } from "../../utils/message-channel.js";
+import {
+  hasAcceptedSessionSpawn,
+  hasCompletionMessageSessionSpawn,
+} from "../accepted-session-spawn.js";
+import {
+  filterAgentRunTerminalPayloadsForPresentation,
+  sanitizeAgentRunTerminalReply,
+} from "../agent-run-terminal-reply.js";
 import {
   externalCliDiscoveryForProviderAuth,
   loadAuthProfileStoreForRuntimeAsync,
@@ -10,43 +19,50 @@ import {
   markAuthProfileSuccess,
   type AuthProfileStore,
 } from "../auth-profiles.js";
-import {
-  resolveCliRuntimeArtifactFingerprint,
-  resolveCliRuntimeOwnerFingerprint,
-} from "../cli-auth-epoch.js";
 import type { CliOutput, CliTerminalInterruption } from "../cli-output-contracts.js";
 import {
   shouldClearFailedCliSessionBinding,
   shouldClearInterruptedCliSessionBinding,
 } from "../cli-session.js";
-import type { EmbeddedAgentRunResult } from "../embedded-agent-runner.js";
+import type { EmbeddedAgentMeta, EmbeddedAgentRunResult } from "../embedded-agent-runner.js";
 import {
   hasCompletedSourceReplyDeliveryEvidence,
+  hasVisibleOutboundDeliveryEvidence,
   resolveExplicitFinalSourceReplyDeliveryEvidence,
 } from "../embedded-agent-runner/delivery-evidence.js";
 import { resolveAuthProfileFailureReason } from "../embedded-agent-runner/run/auth-profile-failure-policy.js";
-import { buildEmbeddedRunPayloads } from "../embedded-agent-runner/run/payloads.js";
 import { mergeAttemptToolMediaPayloads } from "../embedded-agent-runner/run/tool-media-payloads.js";
 import { isFailoverError } from "../failover-error.js";
-import { resolveRetryAfterMs } from "../failover/retry-evidence.js";
-import { resolveReplyExpectation } from "../reply-completion.js";
+import { readErrorRetrySignal } from "../failover/retry-evidence.js";
+import { resolveCyberAccessProgramForProvider } from "../model-catalog-access-programs.js";
+import { resolveConfiguredCyberAccessProgram } from "../model-extra-params.js";
+import {
+  createMissingReplyNotice,
+  MISSING_REPLY_NOTICE_TEXT,
+  resolveReplyCompletion,
+  resolveReplyExpectation,
+  shouldDeliverMissingReplyNotice,
+} from "../reply-completion.js";
 import { recordAgentCleanupFailure } from "../run-cleanup-timeout.js";
 import { CliAuthProfilePreparationError } from "./auth-profile-preparation-error.js";
-import { runCliCleanup } from "./cleanup.js";
+import { preserveCliRequiredCleanupStop, runCliCleanup } from "./cleanup.js";
 import { resolveCliSessionId } from "./cli-run-recovery.js";
 import { projectCliMessagingDeliveryEvidence } from "./delivery-evidence.js";
 import { hashCliReseedPrompt } from "./reseed-envelope.js";
 import type { ClaudeCliRunDiagnosticLifecycle } from "./run-diagnostics.js";
+import {
+  resolveCliSourceReplyMirror,
+  shouldSuppressCliAutomaticFinal,
+  type prepareCliRunTerminalReply,
+} from "./terminal-reply.js";
 import type { PreparedCliRunContext, RunCliAgentParams } from "./types.js";
 
 const log = createSubsystemLogger("agents/cli-runner");
 
-/** Formats the visible terminal reason for an interrupted turn that retained partial output. */
 export function formatCliTerminalInterruption(interruption: CliTerminalInterruption): string {
   return `CLI turn ${interruption.reason} after partial output`;
 }
 
-/** Marks the history reseed this native session received, so imports can strip it. */
 export function buildCliReseedReceipt(params: {
   runParams: RunCliAgentParams;
   output: Pick<CliOutput, "finalPromptText">;
@@ -73,7 +89,6 @@ export function buildCliReseedReceipt(params: {
   };
 }
 
-/** Native continuity for a returned session, keyed to this run's auth and prompt facts. */
 export function buildCliSessionBinding(
   context: PreparedCliRunContext,
   sessionId: string,
@@ -155,7 +170,7 @@ async function settleCliAuthProfile(params: {
         agentDir: params.agentDir,
         runId: params.terminal.runId,
         modelId: params.terminal.modelId,
-        retryAfterMs: resolveRetryAfterMs(formatErrorMessage(error), Date.now(), error),
+        ...readErrorRetrySignal(formatErrorMessage(error), error),
       });
     }
   } catch (error) {
@@ -167,37 +182,6 @@ async function settleCliAuthProfile(params: {
 
 export function isClaudeCliBackend(provider: string): boolean {
   return provider.trim().toLowerCase() === "claude-cli";
-}
-
-export async function assertCliRuntimeBinding(context: PreparedCliRunContext): Promise<void> {
-  if (!context.runtimeArtifactFingerprint) {
-    return;
-  }
-  const currentArtifact = await resolveCliRuntimeArtifactFingerprint({
-    provider: context.params.provider,
-    config: context.params.config ?? context.contextEngineConfig,
-    agentId: context.params.agentId,
-    runtimeArtifactId: context.backendResolved.id,
-  });
-  if (currentArtifact !== context.runtimeArtifactFingerprint) {
-    throw new Error("CLI executable/package artifact changed during successful inference");
-  }
-  if (!context.runtimeOwnerFingerprint) {
-    return;
-  }
-  const currentOwner = await resolveCliRuntimeOwnerFingerprint({
-    provider: context.params.provider,
-    config: context.params.config ?? context.contextEngineConfig,
-    ...(context.agentDir ? { agentDir: context.agentDir } : {}),
-    agentId: context.params.agentId,
-    runtimeOwnerId: context.backendResolved.id,
-    ...(context.effectiveAuthProfileId ? { authProfileId: context.effectiveAuthProfileId } : {}),
-    ...(context.authBindingSkipsLocalCredential ? { skipLocalCredential: true } : {}),
-    runtimeArtifactFingerprint: currentArtifact,
-  });
-  if (currentOwner !== context.runtimeOwnerFingerprint) {
-    throw new Error("CLI runtime owner changed during successful inference");
-  }
 }
 
 export async function settleCliPreparationError(
@@ -249,8 +233,6 @@ async function retireCliRunMcpRuntime(
   if (params.cleanupBundleMcpOnRunEnd !== true) {
     return;
   }
-  // Preparation can open native-policy transports before an execution context exists.
-  // The exact run session owns retirement even if its admission was revoked.
   const { retireSessionMcpRuntime } = await import("../agent-bundle-mcp-tools.js");
   await runCliCleanup(params, "cli-bundle-mcp-retire", async () => {
     await retireSessionMcpRuntime({
@@ -288,17 +270,26 @@ export async function settlePreparedCliRun(params: {
     outcome = completed ? { result: completed } : { error };
   }
   let cleanupError: Error | undefined;
+  let requiredBackendCleanupFailed = false;
   const recordCleanupError = (error: unknown) => {
     recordAgentCleanupFailure();
     cleanupError ??= error instanceof Error ? error : new Error(formatErrorMessage(error));
   };
   try {
-    await runCliCleanup(runParams, "cli-backend-release", async () => {
-      await context.preparedBackend.cleanup?.();
-    });
+    await runCliCleanup(
+      runParams,
+      "cli-backend-release",
+      async () => {
+        await context.preparedBackend.cleanup?.();
+      },
+      "required",
+    );
   } catch (error) {
+    requiredBackendCleanupFailed = true;
     recordCleanupError(error);
   }
+  const preserveRequiredCleanupStop = (error: unknown) =>
+    requiredBackendCleanupFailed ? preserveCliRequiredCleanupStop(error) : error;
   if (runParams.cleanupCliLiveSessionOnRunEnd === true) {
     try {
       const { closeCliLiveSession } = await import("./cli-live-session-registry.js");
@@ -320,11 +311,8 @@ export async function settlePreparedCliRun(params: {
       diagnosticLifecycle?.setPhase("cleanup");
     }
   }
-  // Retiring a caller is not a provider failure and must not quarantine its credential.
   try {
     runParams.assertCurrent?.();
-    // Settle only after backend recovery is exhausted. Recording inside an
-    // attempt would quarantine a healthy profile for a recovered session fault.
     if (context.effectiveAuthProfileId && context.authProfileStore) {
       const profileId = context.effectiveAuthProfileId;
       const authProfileStore = context.authProfileStore;
@@ -352,57 +340,19 @@ export async function settlePreparedCliRun(params: {
     }
   } catch (error) {
     if (!completed) {
-      throw error;
+      throw preserveRequiredCleanupStop(error);
     }
     warnAfterCommit(error);
   }
   if ("error" in outcome) {
-    throw outcome.error instanceof Error
-      ? outcome.error
-      : new Error(formatErrorMessage(outcome.error));
+    throw preserveRequiredCleanupStop(
+      outcome.error instanceof Error ? outcome.error : new Error(formatErrorMessage(outcome.error)),
+    );
   }
   if (cleanupError && !completed && !delivered) {
     throw cleanupError;
   }
   return outcome.result;
-}
-
-export function resolveCliSourceReplyMirror(params: {
-  evidence: Pick<
-    CliOutput,
-    | "didSendViaMessagingTool"
-    | "didDeliverSourceReplyViaMessageTool"
-    | "messagingToolSentTargets"
-    | "messagingToolSourceReplyPayloads"
-  >;
-  runParams: RunCliAgentParams;
-  modelId: string;
-}): { payloads: ReplyPayload[]; delivered: boolean; visibleText?: string } {
-  const { evidence, modelId, runParams } = params;
-  const payloads = buildEmbeddedRunPayloads({
-    assistantTexts: [],
-    lastAssistant: undefined,
-    sessionKey: runParams.sessionKey ?? "",
-    provider: runParams.provider,
-    model: modelId,
-    didSendViaMessagingTool: evidence.didSendViaMessagingTool,
-    didDeliverSourceReplyViaMessageTool: evidence.didDeliverSourceReplyViaMessageTool,
-    messagingToolSentTargets: evidence.messagingToolSentTargets,
-    messagingToolSourceReplyPayloads: evidence.messagingToolSourceReplyPayloads,
-    sourceReplyDeliveryMode: runParams.sourceReplyDeliveryMode,
-    agentId: runParams.agentId,
-    runId: runParams.runId,
-  });
-  const delivered =
-    payloads.length > 0 ||
-    (runParams.sourceReplyDeliveryMode === "message_tool_only" &&
-      evidence.didDeliverSourceReplyViaMessageTool === true);
-  const visibleText =
-    payloads
-      .map((payload) => payload.text?.trim() ?? "")
-      .filter(Boolean)
-      .join("\n\n") || undefined;
-  return { payloads, delivered, visibleText };
 }
 
 function buildCliExecutionMetadata(
@@ -442,6 +392,8 @@ export function buildBlockedCliRunResult(params: {
       finalAssistantVisibleText: message,
       finalAssistantRawText: message,
       livenessState: "blocked",
+      providerStarted: false,
+      terminalReply: sanitizeAgentRunTerminalReply(message),
       error: {
         kind: "hook_block",
         message,
@@ -496,15 +448,25 @@ export function buildCliDeliveredFailure(params: {
   const visiblePayloads =
     payloads.length > 0
       ? payloads
-      : resolveExplicitFinalSourceReplyDeliveryEvidence(evidence) === false
-        ? [{ text: "The reply stopped after sending progress. Please try again.", isError: true }]
+      : resolveExplicitFinalSourceReplyDeliveryEvidence(evidence) === false &&
+          shouldDeliverMissingReplyNotice(runParams)
+        ? [createMissingReplyNotice()]
         : undefined;
+  const terminalReply = sanitizeAgentRunTerminalReply(
+    resolveExplicitFinalSourceReplyDeliveryEvidence(evidence) === true &&
+      hasCompletedSourceReplyDeliveryEvidence(evidence)
+      ? payloads.map((payload) => payload.text ?? "").join("\n\n")
+      : "",
+  );
   return {
     ...(visiblePayloads ? { payloads: visiblePayloads } : {}),
     meta: {
       durationMs: Date.now() - context.started,
       systemPromptReport: context.systemPromptReport,
+      terminalReply,
+      providerStarted: true,
       stopReason: "error",
+      error: { kind: "incomplete_turn", message, fallbackSafe: false },
       ...buildCliExecutionMetadata(context, { result: "error", reason: message }),
       completion: {
         finishReason: "error",
@@ -534,6 +496,7 @@ export function buildCliDeliveredFailure(params: {
 export function buildCliRunResult(params: {
   context: PreparedCliRunContext;
   output: CliOutput;
+  preparedReply: ReturnType<typeof prepareCliRunTerminalReply>;
   effectiveCliSessionId?: string;
   bindingFlushOk?: boolean;
   assistantTranscriptOwned?: boolean;
@@ -541,7 +504,7 @@ export function buildCliRunResult(params: {
   usedHistoryPrompt: boolean;
   userTurnHandled: boolean;
   sessionBindingDisabled: boolean;
-  preparedContextAgentMeta: { contextTokens?: number };
+  preparedContextAgentMeta: Pick<EmbeddedAgentMeta, "contextTokens" | "costUsd" | "cliUsageWrite">;
 }): EmbeddedAgentRunResult {
   const {
     assistantTranscriptOwned,
@@ -551,45 +514,67 @@ export function buildCliRunResult(params: {
     effectiveCliSessionId,
     output,
     preparedContextAgentMeta,
+    preparedReply,
     sessionBindingDisabled,
     usedHistoryPrompt,
     userTurnHandled,
   } = params;
   const runParams = context.params;
-  const text = output.text?.trim();
-  const rawText = output.rawText?.trim();
-  const rawFinalText = output.rawFinalText?.trim();
-  const sourceReplyMirror = resolveCliSourceReplyMirror({
-    evidence: output,
-    runParams,
-    modelId: context.modelId,
-  });
-  const finalAssistantVisibleText = sourceReplyMirror.delivered
-    ? sourceReplyMirror.visibleText
-    : text;
+  const requestedAccessProgram =
+    runParams.cyberAccessProgram ??
+    runParams.sessionEntry?.cyberAccessProgram ??
+    resolveConfiguredCyberAccessProgram({
+      config: runParams.config,
+      provider: runParams.modelProvider ?? runParams.provider,
+      modelId: context.modelId,
+      agentId: runParams.agentId,
+    });
+  const accessProgram = resolveCyberAccessProgramForProvider(
+    requestedAccessProgram,
+    runParams.modelProvider ?? runParams.provider,
+  ).program;
+  const compatibleAccessProgram = resolveCompatibleCyberAccessProgram(["standard"], accessProgram);
+  const rawText = output.rawText ?? output.text;
+  const rawFinalText = output.rawFinalText;
+  const { sourceReplyMirror } = preparedReply;
+  const text = preparedReply.text;
+  const finalAssistantVisibleText = preparedReply.finalMessageText ?? text;
+  let textParts = preparedReply.textParts ?? [text];
+  if (
+    assistantTranscriptOwned &&
+    assistantTranscriptIdempotencyKey &&
+    effectiveCliSessionId &&
+    output.resumeCheckpointId &&
+    !output.terminalInterruption &&
+    !output.yielded &&
+    preparedReply.finalMessageText !== undefined &&
+    isInternalMessageChannel(runParams.messageChannel ?? runParams.messageProvider)
+  ) {
+    textParts = textParts.with(textParts.length - 1, preparedReply.finalMessageText);
+  }
   const payloads =
     sourceReplyMirror.payloads.length > 0
       ? sourceReplyMirror.payloads
-      : sourceReplyMirror.delivered
+      : shouldSuppressCliAutomaticFinal(output, runParams, sourceReplyMirror.delivered)
         ? undefined
         : text
-          ? (output.textParts ?? [text]).map((partText, assistantMessageIndex) =>
-              assistantTranscriptOwned || output.textParts
-                ? setReplyPayloadMetadata(
-                    { text: partText },
-                    {
-                      ...(output.textParts ? { assistantMessageIndex } : {}),
-                      ...(assistantTranscriptOwned ? { assistantTranscriptOwned: true } : {}),
-                      ...(assistantTranscriptIdempotencyKey
-                        ? { assistantTranscriptIdempotencyKey }
-                        : {}),
-                    },
-                  )
-                : { text: partText },
+          ? textParts.flatMap((partText, assistantMessageIndex) =>
+              !partText
+                ? []
+                : assistantTranscriptOwned || output.textParts
+                  ? setReplyPayloadMetadata(
+                      { text: partText },
+                      {
+                        ...(output.textParts ? { assistantMessageIndex } : {}),
+                        ...(assistantTranscriptOwned ? { assistantTranscriptOwned: true } : {}),
+                        ...(assistantTranscriptIdempotencyKey
+                          ? { assistantTranscriptIdempotencyKey }
+                          : {}),
+                      },
+                    )
+                  : { text: partText },
             )
-          : resolveReplyExpectation(runParams) === "optional"
-            ? [{ text: SILENT_REPLY_TOKEN }]
-            : undefined;
+          : undefined;
   const payloadsWithToolMedia = mergeAttemptToolMediaPayloads({
     payloads,
     toolMediaUrls: output.toolMediaUrls,
@@ -597,10 +582,12 @@ export function buildCliRunResult(params: {
     toolTrustedLocalMedia: output.toolTrustedLocalMedia,
     sourceReplyDeliveryMode: runParams.sourceReplyDeliveryMode,
   });
+  const replyExpectation = resolveReplyExpectation(runParams);
+  const payloadsForVisibleCompletion = filterAgentRunTerminalPayloadsForPresentation({
+    payloads: payloadsWithToolMedia,
+  });
   const unflushed = !sessionBindingDisabled && effectiveCliSessionId && bindingFlushOk === false;
   const terminalInterruption = output.terminalInterruption;
-  // Cancellation preserves established continuity, but an unfinished replacement
-  // still needs cleanup even when managed sessions skip the transcript probe.
   const cliSessionBindingCleared =
     sessionBindingDisabled ||
     unflushed ||
@@ -625,7 +612,30 @@ export function buildCliRunResult(params: {
         ? (runParams.sessionId ?? "")
         : (effectiveCliSessionId ?? runParams.sessionId ?? "");
   const yielded = output.yielded === true;
-  const stopReason = terminalInterruption?.reason ?? (yielded ? "end_turn" : "completed");
+  const authoredSilenceRequiresResult =
+    !terminalInterruption &&
+    !yielded &&
+    preparedReply.terminalReply.disposition === "silent" &&
+    !hasAcceptedSessionSpawn(output.acceptedSessionSpawns) &&
+    !hasVisibleOutboundDeliveryEvidence(output) &&
+    resolveReplyCompletion(replyExpectation, "silent").outcome === "missing";
+  const presentationHiddenRequiredReply =
+    !terminalInterruption &&
+    !yielded &&
+    !hasCompletionMessageSessionSpawn(output.acceptedSessionSpawns) &&
+    !hasCompletedSourceReplyDeliveryEvidence(output) &&
+    (payloadsWithToolMedia?.length ?? 0) > 0 &&
+    (payloadsForVisibleCompletion?.length ?? 0) === 0 &&
+    resolveReplyCompletion(replyExpectation, "empty").outcome === "missing";
+  const requiredReplyIncomplete = presentationHiddenRequiredReply || authoredSilenceRequiresResult;
+  const stopReason = requiredReplyIncomplete
+    ? "error"
+    : (terminalInterruption?.reason ?? (yielded ? "end_turn" : "completed"));
+  const resultPayloads = presentationHiddenRequiredReply
+    ? shouldDeliverMissingReplyNotice(runParams)
+      ? [createMissingReplyNotice()]
+      : undefined
+    : payloadsWithToolMedia;
 
   try {
     if (!terminalInterruption && runParams.onSuccessfulAuthBinding) {
@@ -662,64 +672,103 @@ export function buildCliRunResult(params: {
     );
   }
 
+  const cliSessionBinding =
+    persistedCliSessionId &&
+    (runParams.controlOperation !== "compact" || output.resumeCheckpointId !== undefined)
+      ? buildCliSessionBinding(context, persistedCliSessionId, output, reseedReceipt)
+      : undefined;
   return {
-    payloads: payloadsWithToolMedia,
+    payloads: resultPayloads,
     meta: {
       durationMs: Date.now() - context.started,
       ...(output.finalPromptText ? { finalPromptText: output.finalPromptText } : {}),
-      ...(finalAssistantVisibleText ? { finalAssistantVisibleText } : {}),
+      ...(!requiredReplyIncomplete && finalAssistantVisibleText
+        ? { finalAssistantVisibleText }
+        : {}),
       ...(rawText ? { finalAssistantRawText: rawText } : {}),
-      // An empty final message is recorded as "" so capture never falls back to
-      // the cumulative raw text.
+      terminalReply: requiredReplyIncomplete
+        ? { disposition: "empty" as const }
+        : preparedReply.terminalReply,
+      terminalReplyExpectation: replyExpectation,
       ...(rawFinalText !== undefined && rawFinalText !== rawText
         ? { finalAssistantMessageRawText: rawFinalText }
         : {}),
       systemPromptReport: context.systemPromptReport,
-      ...(terminalInterruption
-        ? {
-            aborted: true,
-            providerStarted: true,
-            stopReason,
-            ...(terminalInterruption.reason === "timeout"
-              ? { timeoutPhase: "provider" as const }
-              : {}),
-          }
-        : yielded
-          ? { yielded: true, livenessState: "paused" as const, stopReason }
-          : {}),
+      ...(requiredReplyIncomplete
+        ? { stopReason }
+        : terminalInterruption
+          ? {
+              aborted: true,
+              providerStarted: true,
+              stopReason,
+              ...(terminalInterruption.reason === "timeout"
+                ? { timeoutPhase: "provider" as const }
+                : {}),
+            }
+          : yielded
+            ? { yielded: true, livenessState: "paused" as const, stopReason }
+            : {}),
       ...(output.yieldAcknowledgment ? { yieldAcknowledgment: output.yieldAcknowledgment } : {}),
       ...buildCliExecutionMetadata(context, {
-        result: terminalInterruption?.reason ?? "success",
-        ...(terminalInterruption
-          ? { reason: formatCliTerminalInterruption(terminalInterruption) }
-          : {}),
+        result: requiredReplyIncomplete ? "error" : (terminalInterruption?.reason ?? "success"),
+        ...(requiredReplyIncomplete
+          ? { reason: MISSING_REPLY_NOTICE_TEXT }
+          : terminalInterruption
+            ? { reason: formatCliTerminalInterruption(terminalInterruption) }
+            : {}),
       }),
       completion: {
-        finishReason: terminalInterruption?.reason ?? (yielded ? "end_turn" : "stop"),
+        finishReason: requiredReplyIncomplete
+          ? "error"
+          : (terminalInterruption?.reason ?? (yielded ? "end_turn" : "stop")),
         stopReason,
         refusal: false,
       },
+      ...(requiredReplyIncomplete
+        ? {
+            error: {
+              kind: "incomplete_turn" as const,
+              message: MISSING_REPLY_NOTICE_TEXT,
+              fallbackSafe: false,
+            },
+          }
+        : {}),
       ...(output.toolSummary ? { toolSummary: output.toolSummary } : {}),
+      providerStarted: true,
       agentMeta: {
         sessionId: agentSessionId,
-        // Sessions persist the selected model provider; the CLI backend id stays in
-        // the execution trace and keys native session bindings.
         provider: runParams.modelProvider ?? runParams.provider,
         model: context.modelId,
+        ...(requestedAccessProgram !== undefined &&
+        compatibleAccessProgram !== undefined &&
+        compatibleAccessProgram !== requestedAccessProgram
+          ? {
+              cyberAccessProgramFallback: {
+                previous: requestedAccessProgram,
+                program: compatibleAccessProgram,
+              },
+            }
+          : {}),
+        ...(runParams.modelRoutingProvenance?.stage !== "fallback" &&
+        (runParams.cyberAccessProgram !== undefined ||
+          runParams.sessionEntry?.cyberAccessProgram !== undefined) &&
+        accessProgram !== undefined &&
+        compatibleAccessProgram !== undefined &&
+        compatibleAccessProgram !== accessProgram
+          ? {
+              cyberAccessProgram: compatibleAccessProgram,
+              cyberAccessProgramRepair: {
+                previous: accessProgram,
+                program: compatibleAccessProgram,
+              },
+            }
+          : {}),
         ...preparedContextAgentMeta,
         usage: output.usage,
         ...(output.usage ? { lastCallUsage: output.usage } : {}),
         ...(output.diagnosticUsage ? { diagnosticUsage: output.diagnosticUsage } : {}),
-        ...(persistedCliSessionId
-          ? {
-              cliSessionBinding: buildCliSessionBinding(
-                context,
-                persistedCliSessionId,
-                output,
-                reseedReceipt,
-              ),
-            }
-          : {}),
+        ...output.nativeCompaction,
+        ...(cliSessionBinding ? { cliSessionBinding } : {}),
         ...(cliSessionBindingCleared ? { clearCliSessionBinding: true } : {}),
       },
     },
@@ -727,5 +776,9 @@ export function buildCliRunResult(params: {
     ...(output.acceptedSessionSpawns?.length
       ? { acceptedSessionSpawns: output.acceptedSessionSpawns }
       : {}),
+    ...(output.latestMcpConnectAction
+      ? { latestMcpConnectAction: output.latestMcpConnectAction }
+      : {}),
+    ...(output.successfulCronAdds ? { successfulCronAdds: output.successfulCronAdds } : {}),
   };
 }

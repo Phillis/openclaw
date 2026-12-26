@@ -3,7 +3,23 @@ import { isJsonObject, type JsonValue } from "./protocol.js";
 
 export const CODEX_APP_SERVER_OVERLOADED_ERROR_CODE = -32_001;
 
-/** A scoped guard rejected the request before a physical write. */
+export class CodexCatalogResponseTooLargeError extends Error {
+  constructor() {
+    super("Codex catalog response exceeds 8 MiB; reduce oversized thread previews and retry.");
+    this.name = "CodexCatalogResponseTooLargeError";
+  }
+
+  static fromError(error: unknown): CodexCatalogResponseTooLargeError | undefined {
+    let current = error;
+    for (let depth = 0; current instanceof Error && depth < 8; depth++, current = current.cause) {
+      if (current instanceof CodexCatalogResponseTooLargeError) {
+        return current;
+      }
+    }
+    return undefined;
+  }
+}
+
 export class CodexAppServerScopedRequestRejectedError extends Error {
   constructor(message: string, options?: ErrorOptions) {
     super(message, options);
@@ -11,14 +27,12 @@ export class CodexAppServerScopedRequestRejectedError extends Error {
   }
 }
 
-/** Only definite pre-write rejection permits recovering the original startup cause. */
 export function codexPrewriteRejectionCause(error: unknown): unknown {
   return error instanceof CodexAppServerScopedRequestRejectedError && error.cause !== undefined
     ? error.cause
     : error;
 }
 
-/** RPC error wrapper that preserves app-server error code and data. */
 export class CodexAppServerRpcError extends Error {
   readonly code?: number;
   readonly data?: JsonValue;
@@ -36,8 +50,6 @@ export class CodexAppServerRpcError extends Error {
 }
 
 export function isCodexThreadReadMissingError(error: unknown, threadId: string): boolean {
-  // codex-rs read_thread_view uses this exact invalid_request for a gone thread.
-  // Other validation/storage errors cannot authorize unlinking or replacement.
   return (
     error instanceof CodexAppServerRpcError &&
     error.method === "thread/read" &&
@@ -50,7 +62,6 @@ export function isCodexThreadClosingError(
   error: unknown,
   threadId: string,
 ): error is CodexAppServerRpcError {
-  // Native rejects this resume before acquiring its subscription while teardown is pending.
   return (
     error instanceof CodexAppServerRpcError &&
     error.method === "thread/resume" &&
@@ -89,7 +100,6 @@ export class CodexAppServerLocalRequestCancellationError extends Error {
   }
 }
 
-/** Codex rejects this exact code before enqueueing, including mutating requests. */
 export function isCodexAppServerOverloadError(error: unknown): error is CodexAppServerRpcError {
   return (
     error instanceof CodexAppServerRpcError && error.code === CODEX_APP_SERVER_OVERLOADED_ERROR_CODE

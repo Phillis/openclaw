@@ -47,6 +47,20 @@ During `openclaw --profile rescue onboard`:
 
 Prompts are otherwise identical to normal onboarding.
 
+### Updating with a rescue bot
+
+Both profiles run from the same installation. On releases that update in place (the 2026.11 stable line and earlier), if an update stops with `runtime-artifact-publication` and says that another Gateway, such as `"rescue"`, still uses this installation, the rescue bot is still running from files the update would replace. The updater does not stop or restart another profile's Gateway. Stop the rescue bot, update, run Doctor for the rescue profile, then start it again:
+
+```bash
+openclaw --profile rescue gateway stop --force
+openclaw update
+openclaw --profile rescue doctor --fix
+openclaw --profile rescue gateway status
+openclaw --profile rescue gateway start
+```
+
+`--force` is needed when the shell is not interactive, for example over SSH without a terminal. Doctor migrates the rescue profile's own state if the new version needs it, and it may start the rescue service itself, so check the status before you start it. [How updates run](/cli/update/how-updates-run) describes Gateways that share an installation.
+
 ## General multi-gateway setup
 
 The same isolation pattern works for any pair or group of Gateways on one host. Give each extra Gateway its own named profile and base port.
@@ -108,7 +122,7 @@ Base port = `gateway.port` (or `OPENCLAW_GATEWAY_PORT` / `--port`).
 
 - Sandbox host listener port = base + 1 when the isolated widget/MCP App host is active (unless `mcp.apps.sandboxPort` overrides it).
 - Browser control service port = base + 2 (loopback only).
-- Hosted widget documents and A2UI renderer assets are served on the Gateway HTTP server itself (same port as `gateway.port`).
+- Hosted widget documents are served on the Gateway HTTP server itself (same port as `gateway.port`).
 - Browser profile CDP ports auto-allocate from `browser control port + 9` through `+ 108`.
 
 Override any of these in config or env and you must keep them unique per instance.
@@ -131,6 +145,8 @@ OPENCLAW_CONFIG_PATH=~/.openclaw/rescue.json \
 OPENCLAW_STATE_DIR=~/.openclaw-rescue \
 openclaw gateway --port 19789
 ```
+
+Set both paths in the environment that starts the second Gateway, as absolute paths, rather than through an included config file. Otherwise, it can confirm an update meant for the primary Gateway.
 
 ## Quick checks
 

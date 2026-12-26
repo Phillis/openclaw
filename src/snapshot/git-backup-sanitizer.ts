@@ -1,6 +1,6 @@
-import type { SQLInputValue } from "node:sqlite";
 import { isRecord } from "@openclaw/normalization-core/record-coerce";
 import { stripPluginModelCatalogCredentials } from "../agents/plugin-model-catalog-repair.js";
+import type { PortRow } from "../infra/database-engine/port-descriptor.js";
 import {
   AGENT_SECRET_TABLE_NAMES,
   STATE_SECRET_CONFIG_STATE_KEY_PREFIXES,
@@ -10,14 +10,12 @@ import {
 import type { SnapshotDatabaseIdentity } from "./snapshot-provider.js";
 
 type RedactionIdentity = Pick<SnapshotDatabaseIdentity, "role">;
-type PortRow = Record<string, SQLInputValue>;
 const modelCatalogScopes = ["plugin-model-catalog-v1", "plugin-model-catalog-migration-v1"];
 
 function resolveRedactionIdentity(
   identity: RedactionIdentity,
   postgresFamily?: string,
 ): RedactionIdentity {
-  // A retained store's Git scope need not be its database family (for example Matrix state).
   return {
     role:
       postgresFamily === "state" ? "global" : postgresFamily === "agent" ? "agent" : identity.role,
@@ -44,7 +42,6 @@ export function gitBackupRedaction(
   };
 }
 
-/** Shared by serialized SQLite rows and the portable PostgreSQL image. */
 export function redactGitBackupRow(
   table: string,
   row: Record<string, unknown>,
@@ -55,7 +52,6 @@ export function redactGitBackupRow(
     if (typeof row.namespace !== "string") {
       return false;
     }
-    // Retained keyed stores use the same table with a physical namespace prefix.
     const namespace = row.namespace.replace(/^@retained\./u, "");
     const scope = STATE_SECRET_PLUGIN_SCOPES.find(
       (candidate) =>
@@ -74,7 +70,6 @@ export function redactGitBackupRow(
   }
   if (table === "config_machine_state" && prefixes.length > 0) {
     const stateKey = row.state_key;
-    // Malformed keys cannot establish that the row is outside the secret scopes.
     if (typeof stateKey !== "string" || prefixes.some((prefix) => stateKey.startsWith(prefix))) {
       return false;
     }
@@ -109,7 +104,6 @@ function redactPluginJsonFields(value: unknown, fields: readonly string[]): stri
   }
 }
 
-/** Redact before materialization so credential bytes never enter the portable image. */
 export function createGitBackupRowTransform(
   identity: RedactionIdentity,
   postgresFamily: string,

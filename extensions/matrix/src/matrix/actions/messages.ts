@@ -1,4 +1,6 @@
+import { HTTPError } from "matrix-js-sdk/lib/http-api/index.js";
 import type { Direction } from "matrix-js-sdk/lib/models/event-timeline.js";
+import { formatErrorMessage } from "openclaw/plugin-sdk/error-runtime";
 import { normalizeOptionalString } from "openclaw/plugin-sdk/string-coerce-runtime";
 import { resolveMatrixReplacementContent } from "../media-text.js";
 import { fetchMatrixPollMessageSummary, resolveMatrixPollRootEventId } from "../poll-summary.js";
@@ -15,6 +17,8 @@ import {
 } from "./types.js";
 
 const MATRIX_THREAD_RELATIONS_START_CURSOR_PREFIX = "openclaw.matrix.thread-relations-start:";
+const MATRIX_READ_CURSOR_HINT =
+  "Matrix read before/after take a pagination token from a previous read's nextBatch or prevBatch, not an event id; use messageId to read one event.";
 
 function resolveMatrixReplacementTarget(event: MatrixRawEvent): string | undefined {
   const relation = event.content["m.relates_to"];
@@ -120,11 +124,14 @@ export async function readMatrixMessages(
   nextBatch?: string | null;
   prevBatch?: string | null;
 }> {
+  const rawBefore = normalizeOptionalString(opts.before);
+  const rawAfter = normalizeOptionalString(opts.after);
+  if (rawBefore && rawAfter) {
+    throw new Error("Matrix read accepts either before or after, not both.");
+  }
   return await withResolvedRoomAction(roomId, opts, async (client, resolvedRoom) => {
     const limit = resolveMatrixActionLimit(opts.limit, 20);
-    const rawBefore = normalizeOptionalString(opts.before);
-    const rawAfter = normalizeOptionalString(opts.after);
-    const dir = opts.after ? "f" : "b";
+    const dir = rawAfter ? "f" : "b";
     const threadId = normalizeOptionalString(opts.threadId);
     const isThreadRelationsStartCursor = threadId
       ? rawBefore === encodeMatrixThreadRelationsStartCursor(threadId)
@@ -143,19 +150,18 @@ export async function readMatrixMessages(
     if (threadRootEventId) {
       seenPollRoots.add(threadRootEventId);
     }
-    const relationPage =
-      threadId && relationLimit > 0
-        ? await client.getRelations(resolvedRoom, threadId, "m.thread", undefined, {
-            dir: dir as Direction,
-            from: token,
-            limit: relationLimit,
-          })
-        : null;
-    // Flat room history uses the low-level endpoint for compatibility; threaded reads use
-    // the SDK relations helper so encrypted rooms get the SDK's event-type translation.
-    const flatPage = threadId
-      ? null
-      : ((await client.doRequest(
+    let page;
+    if (threadId) {
+      page = await withMatrixReadCursorHint(token, () =>
+        client.getRelations(resolvedRoom, threadId, "m.thread", undefined, {
+          dir: dir as Direction,
+          from: token,
+          limit: relationLimit,
+        }),
+      );
+    } else {
+      const rawPage = (await withMatrixReadCursorHint(token, () =>
+        client.doRequest(
           "GET",
           `/_matrix/client/v3/rooms/${encodeURIComponent(resolvedRoom)}/messages`,
           {
@@ -163,13 +169,15 @@ export async function readMatrixMessages(
             limit,
             from: token,
           },
-        )) as { chunk: MatrixRawEvent[]; start?: string; end?: string });
-    const hydratedChunk = await client.hydrateEvents(
-      resolvedRoom,
-      relationPage ? (rootFillsThreadPage ? [] : relationPage.events) : (flatPage?.chunk ?? []),
-    );
-    // Matrix edits are separate timeline events; apply only the newest valid,
-    // same-sender replacement so streaming updates cannot duplicate a message.
+        ),
+      )) as { chunk: MatrixRawEvent[]; start?: string; end?: string };
+      page = {
+        events: await client.hydrateEvents(resolvedRoom, rawPage.chunk ?? []),
+        nextBatch: dir === "b" && rawPage.end === rawPage.start ? null : (rawPage.end ?? null),
+        prevBatch: rawPage.start ?? null,
+      };
+    }
+    const hydratedChunk = rootFillsThreadPage ? [] : page.events;
     const { pageEventIds, replacements } = resolveLatestMatrixReplacements(hydratedChunk);
     const messages: MatrixMessageSummary[] = [];
     if (threadRootSummary) {
@@ -197,8 +205,6 @@ export async function readMatrixMessages(
           ) {
             continue;
           }
-          // Incremental pages can contain an edit without its original; keep
-          // the valid update instead of silently dropping the visible change.
           messages.push(summarizeMatrixRawEvent(event));
           continue;
         }
@@ -244,15 +250,35 @@ export async function readMatrixMessages(
       }
     }
     const nextBatch =
-      rootFillsThreadPage && threadId && relationPage?.events.length
+      rootFillsThreadPage && threadId && page.events.length
         ? encodeMatrixThreadRelationsStartCursor(threadId)
-        : (relationPage?.nextBatch ?? flatPage?.end ?? null);
+        : page.nextBatch;
     return {
       messages,
       nextBatch,
-      prevBatch: relationPage?.prevBatch ?? flatPage?.start ?? null,
+      prevBatch: page.prevBatch,
     };
   });
+}
+
+async function withMatrixReadCursorHint<T>(
+  token: string | undefined,
+  request: () => Promise<T>,
+): Promise<T> {
+  try {
+    return await request();
+  } catch (err) {
+    const status =
+      err instanceof HTTPError
+        ? err.httpStatus
+        : err instanceof Error && "statusCode" in err
+          ? err.statusCode
+          : undefined;
+    if (token === undefined || (status !== 400 && status !== 500)) {
+      throw err;
+    }
+    throw new Error(`${formatErrorMessage(err)}. ${MATRIX_READ_CURSOR_HINT}`, { cause: err });
+  }
 }
 
 function encodeMatrixThreadRelationsStartCursor(threadId: string): string {
@@ -265,13 +291,7 @@ async function fetchDisplayableThreadRootSummary(
   resolvedRoom: string,
   threadId: string,
 ): Promise<MatrixMessageSummary | undefined> {
-  const rawRootEvent = (await client
-    .getEvent(resolvedRoom, threadId)
-    .catch(() => null)) as MatrixRawEvent | null;
-  if (!rawRootEvent) {
-    return undefined;
-  }
-  const rootEvent = (await client.hydrateEvents(resolvedRoom, [rawRootEvent]))[0];
+  const rootEvent = await client.getEvent(resolvedRoom, threadId).catch(() => null);
   if (!rootEvent || rootEvent.unsigned?.redacted_because) {
     return undefined;
   }
@@ -301,12 +321,8 @@ async function isMatrixPollRootThreaded(params: {
   if (isMatrixThreadEvent(params.event)) {
     return true;
   }
-  const rootEvent = (await params.client
+  const rootEvent = await params.client
     .getEvent(params.resolvedRoom, params.pollRootId)
-    .catch(() => null)) as MatrixRawEvent | null;
-  if (!rootEvent) {
-    return false;
-  }
-  const hydratedRoot = (await params.client.hydrateEvents(params.resolvedRoom, [rootEvent]))[0];
-  return hydratedRoot ? isMatrixThreadEvent(hydratedRoot) : false;
+    .catch(() => null);
+  return rootEvent ? isMatrixThreadEvent(rootEvent) : false;
 }

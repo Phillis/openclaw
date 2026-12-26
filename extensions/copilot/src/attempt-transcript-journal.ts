@@ -5,12 +5,18 @@ import {
   restorePreparedUserTurnOperationalMetaForRuntime,
   runAgentHarnessBeforeMessageWriteHook,
 } from "openclaw/plugin-sdk/agent-harness-runtime";
+import {
+  copyInternalToolResultState,
+  isActiveTurnTainted,
+  messageTaintsTurn,
+  withAssistantTurnTaint,
+} from "openclaw/plugin-sdk/agent-harness-tool-runtime";
 import { createDeferred } from "openclaw/plugin-sdk/extension-shared";
 import {
   appendSessionTranscriptMessageByIdentityStrict,
   appendSessionTranscriptMessagesByIdentity,
   publishSessionTranscriptUpdateByIdentity,
-  readVisibleSessionTranscriptMessageEntries,
+  withSessionTranscriptWrite,
   type SessionTranscriptTargetParams,
   type TranscriptEntryAnchor,
 } from "openclaw/plugin-sdk/session-transcript-runtime";
@@ -58,31 +64,6 @@ function readTurnTaintMetadata(message: AgentMessage): TurnTaintMetadata | undef
     : undefined;
 }
 
-function isActiveTurnTainted(messages: readonly AgentMessage[]): boolean {
-  for (const message of messages.toReversed()) {
-    if (message.role === "user") {
-      return false;
-    }
-    const metadata = readTurnTaintMetadata(message);
-    if (metadata?.turnTainted === true || metadata?.resultContentSource === "network") {
-      return true;
-    }
-  }
-  return false;
-}
-
-function withAssistantTurnTaint(
-  message: Extract<AgentMessage, { role: "assistant" }>,
-  tainted: boolean,
-) {
-  return tainted
-    ? ({
-        ...message,
-        __openclaw: { ...readTurnTaintMetadata(message), turnTainted: true },
-      } as typeof message)
-    : message;
-}
-
 export type AttemptTranscriptJournal = ReturnType<typeof createAttemptTranscriptJournal>;
 
 export function createAttemptTranscriptJournal(params: {
@@ -96,10 +77,10 @@ export function createAttemptTranscriptJournal(params: {
   const projectDisplay = (message: AgentMessage) =>
     projectAgentHarnessTranscriptMessageForDisplay({
       hidden: hiddenTurn || (message as { display?: boolean }).display === false,
+      inputProvenance: params.attempt.inputProvenance,
       message,
     });
   const messagesSnapshot = [...params.messages];
-  let turnTainted = isActiveTurnTainted(messagesSnapshot);
   const snapshotIdempotencyKeys = new Set(
     messagesSnapshot.flatMap((message) => {
       const key = readIdempotencyKey(message);
@@ -125,12 +106,12 @@ export function createAttemptTranscriptJournal(params: {
       }
     }
   };
-  // The host recorder owns prompt construction. Missing recorders fail closed
-  // before dispatch below; the journal never reconstructs a prompt string.
   const currentUser = params.attempt.userTurnTranscriptRecorder?.message;
   if (currentUser) {
     replaceTailUser(currentUser, projectDisplay(currentUser));
   }
+  let turnTainted =
+    params.attempt.isTurnTainted?.() === true || isActiveTurnTainted(messagesSnapshot);
   const manager = params.attempt.sessionManager;
   const owner =
     manager && !manager.getSessionTarget()
@@ -178,7 +159,6 @@ export function createAttemptTranscriptJournal(params: {
     let receipt = sdkUserPersistenceReceipts.get(eventId);
     if (!receipt) {
       receipt = createDeferred<void>();
-      // Unclaimed SDK events still need observable failures without unhandled rejections.
       void receipt.promise.catch(() => undefined);
       sdkUserPersistenceReceipts.set(eventId, receipt);
       if (firstFailure) {
@@ -194,8 +174,6 @@ export function createAttemptTranscriptJournal(params: {
     if (firstFailure) {
       return;
     }
-    // The SDK checkpoint can advance before this queue. SQLite closes the window inside a
-    // complete group; a crash between groups leaves a structurally valid prefix.
     queue = queue.then(() => (firstFailure ? undefined : task())).catch(captureFailure);
   };
 
@@ -204,18 +182,18 @@ export function createAttemptTranscriptJournal(params: {
     options: { singleton?: boolean } = {},
   ): TranscriptMessage | undefined => {
     assertMemoryOwnerCurrent();
-    const message = structuredClone(write.message) as TranscriptMessage;
+    const message = write.message;
     const originalReplayPayload = projectReplayPayload(message);
     const hooked = runAgentHarnessBeforeMessageWriteHook({
       message: structuredClone(message) as TranscriptMessage,
       agentId: owner.kind === "durable" ? owner.target.agentId : params.attempt.agentId,
       sessionKey: owner.kind === "durable" ? owner.target.sessionKey : params.attempt.sessionKey,
-      // Tool-group narrative is replay state, not the dispatcher's terminal attachment reply.
       prepareAssistantTranscriptMessage:
         options.singleton && !hiddenTurn
           ? params.attempt.prepareAssistantTranscriptMessage
           : undefined,
     });
+    assertMemoryOwnerCurrent();
     if (!hooked) {
       return undefined;
     }
@@ -310,25 +288,22 @@ export function createAttemptTranscriptJournal(params: {
               return key ? [key] : [];
             }),
           )
-        : new Set(
-            (await readVisibleSessionTranscriptMessageEntries(owner.target)).flatMap((entry) =>
-              entry.idempotencyKey ? [entry.idempotencyKey] : [],
-            ),
-          );
+        : (
+            await withSessionTranscriptWrite(owner.target, (transcript) =>
+              transcript.readMessageFacts({
+                idempotencyKeys: keys.filter((key) => key !== undefined),
+                activeBranchOnly: true,
+              }),
+            )
+          ).existingIdempotencyKeys;
     const persistedCount = keys.filter((key) => key && persistedKeys.has(key)).length;
     if (persistedCount > 0 && persistedCount < writes.length) {
-      // The pre-atomic journal was never shipped. Partial identity is corruption,
-      // not a runtime compatibility shape; recovery stays fail-closed.
       throw new Error("Copilot transcript found a partial persisted tool group");
     }
-    // Hooks must finish before BEGIN. This skips steady-state replay hooks; the
-    // transaction still revalidates all identities against cross-process races.
     const messages =
       persistedCount === writes.length
         ? writes.map((write) => write.message)
         : writes.map((write) => prepare(write));
-    // Hook omission belongs to policy, but the journal owns structure: one block or
-    // structurally destructive rewrite suppresses the complete assistant/result group.
     if (
       messages.some((message) => !message) ||
       !isCompleteToolGroup(messages as TranscriptMessage[], group.order)
@@ -410,8 +385,6 @@ export function createAttemptTranscriptJournal(params: {
   };
 
   const drainQueue = async () => {
-    // SDK events can append work while an earlier write is pending. Drain until
-    // the observed tail stays stable so finalization cannot outrun persistence.
     while (true) {
       const tail = queue;
       await tail;
@@ -424,8 +397,6 @@ export function createAttemptTranscriptJournal(params: {
   const barrier = async (boundary: string) => {
     await drainQueue();
     if (!firstFailure) {
-      // Give an already-delivered SDK event one microtask turn to reach the
-      // bridge, then re-drain without another yield before returning.
       await Promise.resolve();
       await drainQueue();
     }
@@ -455,8 +426,6 @@ export function createAttemptTranscriptJournal(params: {
         return await send();
       }
       const registration = createDeferred<void>();
-      // SDK events can precede the send response. Queue the gate before dispatch,
-      // then bind the returned id before releasing it; concurrent sends need no FIFO guessing.
       schedule(() => registration.promise);
       try {
         const messageId = await send();
@@ -619,7 +588,7 @@ export function createAttemptTranscriptJournal(params: {
       if (!claim(input.eventId)) {
         return;
       }
-      turnTainted ||= readTurnTaintMetadata(input.message)?.resultContentSource === "network";
+      turnTainted ||= messageTaintsTurn(input.message);
       schedule(async () => {
         const group = pendingTools;
         if (!group || !group.order.includes(input.message.toolCallId)) {
@@ -627,10 +596,10 @@ export function createAttemptTranscriptJournal(params: {
         }
         group.results.set(input.message.toolCallId, {
           eventId: input.eventId,
-          message: {
+          message: copyInternalToolResultState(input.message, {
             ...input.message,
             idempotencyKey: `copilot-sdk:${params.sdkSessionId}:${input.eventId}`,
-          } as TranscriptMessage,
+          }),
         });
         replayInvalid ||= input.replayIncomplete === true;
         if (!group.order.every((toolCallId) => group.results.has(toolCallId))) {
@@ -643,6 +612,12 @@ export function createAttemptTranscriptJournal(params: {
           ownAssistant(group.assistantKey, false);
         } else {
           for (const result of results) {
+            if (result.message.role === "toolResult" && result.appended) {
+              copyInternalToolResultState(
+                group.results.get(result.message.toolCallId)!.message,
+                result.message,
+              );
+            }
             appended = accept(result as AppendResult) || appended;
           }
           ownAssistant(group.assistantKey, true, results.at(-1)?.anchor);
@@ -706,8 +681,6 @@ function isCurrentJournalIdentity(
   key: string,
   params: { attempt: AttemptParamsLike; sdkSessionId: string },
 ): boolean {
-  // Old mirror keys can be content fingerprints and are not turn identity.
-  // Current journal keys use a run id or the SDK's unique event id.
   return (
     key === `${params.attempt.runId}:user` || key.startsWith(`copilot-sdk:${params.sdkSessionId}:`)
   );

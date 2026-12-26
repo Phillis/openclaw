@@ -4,6 +4,8 @@ import {
   type NodePermissionRequest,
 } from "../../../packages/gateway-protocol/src/node-permissions.js";
 import { registerListener } from "../../../src/shared/listeners.js";
+import { t } from "../lib/local-error-catalog.ts";
+import { listen } from "../lib/reactive/listener.ts";
 import {
   nativeChromeExtensionSetupActionSchema,
   nativeChromeExtensionSetupResultSchema,
@@ -40,9 +42,9 @@ const nativeDeviceSettingsSnapshotSchema = z.object({
     platform: z.enum(["macos", "ios", "linux", "windows"]),
     formFactor: z.enum(["phone", "pad", "desktop"]).optional(),
     modelName: z.string().optional(),
-    appVersion: z.string(), // CFBundleShortVersionString
-    appBuild: z.string(), // CFBundleVersion
-    profileName: z.string().nullable(), // OPENCLAW_PROFILE name when active, else null
+    appVersion: z.string(),
+    appBuild: z.string(),
+    profileName: z.string().nullable(),
     nodeId: z.string().optional(),
   }),
   app: z
@@ -51,15 +53,14 @@ const nativeDeviceSettingsSnapshotSchema = z.object({
       notificationsEnabled: z.boolean().optional(),
       showDockIcon: z.boolean().optional(),
       nativeExperienceEnabled: z.boolean().optional(),
-      // Advertised by hosts with Dock icon selection.
       iconStyle: z.object({ selectedId: z.string(), available: namedDevicesSchema }).optional(),
       iconAnimationsEnabled: z.boolean().optional(),
       launchAtLogin: z.boolean().optional(),
-      launchAtLoginAvailable: z.boolean().optional(), // false for named profiles or unbundled apps
+      launchAtLoginAvailable: z.boolean().optional(),
       keepGatewayRunning: z.boolean().optional(),
-      keepGatewayRunningAvailable: z.boolean().optional(), // local Gateway is managed by the app
+      keepGatewayRunningAvailable: z.boolean().optional(),
       quickChatEnabled: z.boolean().optional(),
-      quickChatShortcut: z.string().nullable().optional(), // human display string; null when unset
+      quickChatShortcut: z.string().nullable().optional(),
       debugPaneEnabled: z.boolean().optional(),
     })
     .optional(),
@@ -90,15 +91,15 @@ const nativeDeviceSettingsSnapshotSchema = z.object({
   browser: z
     .object({
       chromeSetupActions: z.array(nativeChromeExtensionSetupActionSchema).optional(),
-      importAvailable: z.boolean().optional(), // local import action; discovery waits for user intent
+      importAvailable: z.boolean().optional(),
       cookieSync: z
         .object({
-          available: z.boolean(), // remote mode with an external CLI
+          available: z.boolean(),
           enabled: z.boolean(),
           domains: z.array(z.string()),
           targetProfile: z.string(),
           state: z.enum(["off", "idle", "running", "error"]),
-          detail: z.string().nullable(), // human status line
+          detail: z.string().nullable(),
         })
         .optional(),
     })
@@ -107,8 +108,6 @@ const nativeDeviceSettingsSnapshotSchema = z.object({
     .object({
       entries: z.array(
         permissionEntrySchema.extend({
-          // v2026.9.5 native apps publish this retired entry. Accept only on input
-          // until the minimum supported app omits it; never expose a command or row.
           id: permissionIdSchema.exclude(["eventPosting"]).or(z.literal("automation")),
         }),
       ),
@@ -127,16 +126,19 @@ const nativeDeviceSettingsSnapshotSchema = z.object({
     })
     .transform(({ entries, additionalEntries = [], ...permissions }) => ({
       ...permissions,
-      // Preserve native display order while keeping the released closed entry vocabulary on the wire.
       entries: [...entries, ...additionalEntries].flatMap(({ id, status, state }) =>
         id === "automation" ? [] : [{ id, status, ...(state ? { state } : {}) }],
       ),
     })),
   voice: z.object({
-    supported: z.boolean(), // voice wake runtime available on this device
-    wakeEnabled: z.boolean(), // AppState.swabbleEnabled
+    supported: z.boolean(),
+    wakeEnabled: z.boolean(),
     wakeTriggersTalkMode: z.boolean().optional(),
     pushToTalkEnabled: z.boolean().optional(),
+    talkStartChimeEnabled: z.boolean().optional(),
+    talkEndChimeEnabled: z.boolean().optional(),
+    talkReplyChimeEnabled: z.boolean().optional(),
+    talkReplyChimeAvailable: z.boolean().optional(),
     talkPhaseSoundsEnabled: z.boolean().optional(),
     talkShiftToStopEnabled: z.boolean().optional(),
     realtimeRelayEnabled: z.boolean().optional(),
@@ -148,7 +150,7 @@ const nativeDeviceSettingsSnapshotSchema = z.object({
     speakerphoneEnabled: z.boolean().optional(),
     microphone: z
       .object({
-        selectedId: z.string().nullable(), // null = System Default
+        selectedId: z.string().nullable(),
         devices: namedDevicesSchema,
       })
       .optional(),
@@ -162,8 +164,8 @@ const nativeDeviceSettingsSnapshotSchema = z.object({
   }),
   updates: z
     .object({
-      available: z.boolean(), // Sparkle updater present and usable
-      automatic: z.boolean(), // drives automatic checks and downloads
+      available: z.boolean(),
+      automatic: z.boolean(),
       unavailableReason: z.string().nullable(),
     })
     .optional(),
@@ -200,6 +202,9 @@ export type SettingKey =
   | "voice.wakeEnabled"
   | "voice.wakeTriggersTalkMode"
   | "voice.pushToTalkEnabled"
+  | "voice.talkStartChimeEnabled"
+  | "voice.talkEndChimeEnabled"
+  | "voice.talkReplyChimeEnabled"
   | "voice.talkPhaseSoundsEnabled"
   | "voice.talkShiftToStopEnabled"
   | "voice.realtimeRelayEnabled"
@@ -209,9 +214,9 @@ export type SettingKey =
   | "voice.talkButtonEnabled"
   | "voice.talkBackgroundEnabled"
   | "voice.speakerphoneEnabled"
-  | "voice.microphone" // value: string id | null
-  | "voice.locale.primary" // value: string
-  | "voice.locale.additional" // value: string[]
+  | "voice.microphone"
+  | "voice.locale.primary"
+  | "voice.locale.additional"
   | "updates.automatic";
 
 type NativePanel =
@@ -242,8 +247,6 @@ type NativeDeviceSettingsMessage =
 const legacyChromeInstallResultSchema = z.object({
   nativeHostRegistered: z.boolean(),
   installRequested: z.boolean(),
-  // v2026.9.5 Mac apps can load newer Gateway UIs but omit this in setup replies.
-  // Keep optional until the minimum supported Mac app includes status discovery.
   installedProfiles: z.number().int().nonnegative().optional(),
   discoveredProfiles: z.number().int().nonnegative(),
 });
@@ -254,12 +257,13 @@ const legacyChromeStatusResultSchema = legacyChromeInstallResultSchema.required(
 
 export type NativeDeviceSettingsCapability = {
   readonly snapshot: NativeDeviceSettingsSnapshot | null;
+  readonly initialSnapshot: Promise<NativeDeviceSettingsSnapshot | null>;
   subscribe(listener: (snapshot: NativeDeviceSettingsSnapshot) => void): () => void;
   set(
     key: SettingKey,
     value: boolean | string | string[] | null,
     onSettled?: (error?: Error) => void,
-  ): void;
+  ): Promise<void>;
   requestPermission(id: PermissionId): void;
   openSystemSettings(id: PermissionId): void;
   resolvePermission?: (this: void, request: NodePermissionRequest) => Promise<void>;
@@ -268,7 +272,6 @@ export type NativeDeviceSettingsCapability = {
   setupChromeExtension(
     action: NativeChromeExtensionSetupAction,
   ): Promise<NativeChromeExtensionSetupResult>;
-  /** Released native contract-1 installation projection; not a second installer. */
   installChromeExtension?(): Promise<LegacyChromeInstallResult>;
   chromeExtensionStatus?(): Promise<LegacyChromeInstallResult>;
   refresh(): void;
@@ -304,7 +307,12 @@ export function createNativeDeviceSettingsCapability(): NativeDeviceSettingsCapa
     nativeWindow["__OPENCLAW_NATIVE_DEVICE_SETTINGS__"],
   );
   let snapshot = initial.success ? initial.data : null;
+  const initialSnapshot = Promise.withResolvers<NativeDeviceSettingsSnapshot | null>();
+  if (snapshot) {
+    initialSnapshot.resolve(snapshot);
+  }
   let disposed = false;
+  const pendingRequests = new Set<() => void>();
   const isCurrent = () =>
     !disposed &&
     nativeWindow.webkit?.messageHandlers?.openclawDeviceSettings === handler &&
@@ -312,12 +320,14 @@ export function createNativeDeviceSettingsCapability(): NativeDeviceSettingsCapa
   const listeners = new Set<(snapshot: NativeDeviceSettingsSnapshot) => void>();
   const acceptSnapshot = (next: NativeDeviceSettingsSnapshot) => {
     if (
-      snapshot?.revision !== undefined &&
-      (next.revision === undefined || next.revision <= snapshot.revision)
+      disposed ||
+      (snapshot?.revision !== undefined &&
+        (next.revision === undefined || next.revision <= snapshot.revision))
     ) {
       return false;
     }
     snapshot = next;
+    initialSnapshot.resolve(next);
     return true;
   };
   const onChange = (event: Event) => {
@@ -334,25 +344,31 @@ export function createNativeDeviceSettingsCapability(): NativeDeviceSettingsCapa
     message: NativeDeviceSettingsMessage,
     onSettled?: (error?: Error) => void,
   ) => {
+    if (disposed) {
+      return;
+    }
     let failure: Error | undefined;
+    const { promise, resolve } = Promise.withResolvers<void>();
+    pendingRequests.add(resolve);
     try {
-      const reply = await post(message);
+      const reply = await Promise.race([post(message), promise]);
       if (disposed) {
         return;
       }
       if (message.type === "set") {
         const result = nativeDeviceSettingsSnapshotSchema.safeParse(reply);
         if (!result.success) {
-          throw new Error("Native settings returned an invalid edit result");
+          throw new Error(t("nativeDeviceEditError"));
         }
         acceptSnapshot(result.data);
       }
     } catch (error) {
       failure = error instanceof Error ? error : new Error(String(error));
       console.warn("Native device settings request failed", error);
+    } finally {
+      pendingRequests.delete(resolve);
     }
     if (!disposed && message.type === "set") {
-      // Clear the originating draft before notifying whichever page is now mounted.
       onSettled?.(failure);
       const current = snapshot;
       if (current) {
@@ -360,10 +376,8 @@ export function createNativeDeviceSettingsCapability(): NativeDeviceSettingsCapa
       }
     }
   };
-  // System Settings can change permissions while the app is backgrounded.
   const refresh = () => void send({ type: "status" });
-  window.addEventListener(CHANGE_EVENT, onChange);
-  window.addEventListener("focus", refresh);
+  const stops = [listen(window, CHANGE_EVENT, onChange), listen(window, "focus", refresh)];
   refresh();
   const legacyChromeRequest = async (
     type: "chrome-extension-status" | "install-chrome-extension",
@@ -386,7 +400,6 @@ export function createNativeDeviceSettingsCapability(): NativeDeviceSettingsCapa
     if (!isCurrent() || snapshot?.device.nodeId !== request.nodeId) {
       throw new Error("This permission belongs to another device");
     }
-    // Native revalidates the node identity immediately before requesting access.
     try {
       await post({ type: "resolve-permission", request });
     } finally {
@@ -396,11 +409,12 @@ export function createNativeDeviceSettingsCapability(): NativeDeviceSettingsCapa
     }
   };
   return {
+    initialSnapshot: initialSnapshot.promise,
     get snapshot() {
       return snapshot;
     },
     subscribe: (listener) => registerListener(listeners, listener),
-    set: (key, value, onSettled) => void send({ type: "set", key, value }, onSettled),
+    set: (key, value, onSettled) => send({ type: "set", key, value }, onSettled),
     requestPermission: (id) => void send({ type: "request-permission", id }),
     openSystemSettings: (id) => void send({ type: "open-system-settings", id }),
     get resolvePermission() {
@@ -442,8 +456,10 @@ export function createNativeDeviceSettingsCapability(): NativeDeviceSettingsCapa
     refresh,
     dispose() {
       disposed = true;
-      window.removeEventListener(CHANGE_EVENT, onChange);
-      window.removeEventListener("focus", refresh);
+      initialSnapshot.resolve(null);
+      pendingRequests.forEach((stop) => stop());
+      pendingRequests.clear();
+      stops.forEach((stop) => stop());
       listeners.clear();
     },
   };

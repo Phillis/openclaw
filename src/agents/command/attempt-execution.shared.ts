@@ -1,5 +1,3 @@
-/** Shared session persistence for agent attempt execution. */
-import { clearCommittedSessionResetRuntimeState } from "../../auto-reply/reply/session-reset-cleanup.js";
 import { createSessionWorkStartChangedError } from "../../config/sessions/lifecycle.js";
 import { patchSessionEntryCore } from "../../config/sessions/session-accessor.js";
 import type { SessionResetBoundaryWrite } from "../../config/sessions/session-accessor.lifecycle-types.js";
@@ -12,8 +10,6 @@ import {
 } from "../../config/sessions/session-source-authority.js";
 import { normalizeStoreSessionKey } from "../../config/sessions/store-entry.js";
 import type { SessionEntry } from "../../config/sessions/types.js";
-import { createSubsystemLogger } from "../../logging/subsystem.js";
-import { clearBootstrapSnapshotOnSessionBoundary } from "../bootstrap-cache.js";
 type PersistSessionEntryParams = {
   agentId: string;
   sessionStore: Record<string, SessionEntry>;
@@ -27,7 +23,6 @@ type PersistSessionEntryParams = {
   shouldPersist?: (entry: SessionEntry | undefined) => boolean;
 };
 
-/** Persists one session entry while keeping the caller's in-memory store aligned. */
 export async function persistAgentSession(
   params: PersistSessionEntryParams,
 ): Promise<SessionEntry | undefined> {
@@ -48,8 +43,6 @@ export async function persistAgentSession(
     if (current.sessionId !== params.initialEntry.sessionId) {
       return null;
     }
-    // Agent turns persist broad snapshots. Project only this turn's changes
-    // so a stale snapshot cannot restore fields changed or cleared meanwhile.
     return mergeSessionSnapshotChanges({
       initial: params.initialEntry,
       next: params.entry,
@@ -74,7 +67,10 @@ export async function persistAgentSession(
           buildNextEntry: ({ currentEntry }) => {
             const entry = buildEntry(currentEntry);
             if (!entry) {
-              throw createSessionWorkStartChangedError(params.sessionKey);
+              throw createSessionWorkStartChangedError(
+                params.sessionKey,
+                currentEntry ? "session replaced" : "session removed",
+              );
             }
             return entry;
           },
@@ -98,19 +94,6 @@ export async function persistAgentSession(
   }
   if (!published) {
     params.sessionStore[params.sessionKey] = persisted;
-  }
-  if (params.resetBoundary) {
-    // Once committed, cleanup remains owned even if the awaiting turn was cancelled.
-    clearBootstrapSnapshotOnSessionBoundary({
-      boundaryAppended: true,
-      sessionKey: params.sessionKey,
-    });
-    clearCommittedSessionResetRuntimeState({
-      previousSessionEntry: params.initialEntry,
-      agentId: params.agentId,
-      sessionKey: params.sessionKey,
-      onError: (error) => createSubsystemLogger("agents/agent-command").warn(String(error)),
-    });
   }
   return persisted;
 }

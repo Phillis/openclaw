@@ -24,7 +24,6 @@ export * from "./config-doctor-api.js";
 const MSTEAMS_PLUGIN_ID = "Microsoft Teams";
 
 function listAgentIds(config: unknown): string[] {
-  // State migration receives the preserved config from before core roster migration.
   const ids = new Set<string>(["main"]);
   const agents = isRecord(config) && isRecord(config.agents) ? config.agents : undefined;
   if (isRecord(agents?.entries)) {
@@ -189,22 +188,15 @@ export const stateMigrations: PluginDoctorStateMigration[] = [
       }
       if (!existing) {
         try {
-          await store.registerIfAbsent(MSTEAMS_DELEGATED_TOKEN_KEY, token);
+          if (!(await store.registerIfAbsent(MSTEAMS_DELEGATED_TOKEN_KEY, token))) {
+            throw new Error("Canonical state appeared during offline import.");
+          }
         } catch (error) {
           warnings.push(
             `Failed importing ${MSTEAMS_PLUGIN_ID} delegated OAuth token: ${String(error)}; left legacy source in place`,
           );
           return { changes, warnings };
         }
-      }
-      const persisted = normalizeMSTeamsDelegatedTokens(
-        await store.lookup(MSTEAMS_DELEGATED_TOKEN_KEY),
-      );
-      if (!persisted || JSON.stringify(persisted) !== JSON.stringify(token)) {
-        warnings.push(
-          `Failed verifying ${MSTEAMS_PLUGIN_ID} delegated OAuth token in plugin state; left legacy source in place`,
-        );
-        return { changes, warnings };
       }
       changes.push(`Migrated ${MSTEAMS_PLUGIN_ID} delegated OAuth token -> plugin state`);
       await archiveLegacyStateSource({

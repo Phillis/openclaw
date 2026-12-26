@@ -1,5 +1,8 @@
 #!/bin/bash
 
+
+source "$(dirname "${BASH_SOURCE[0]}")/mac-disk-image.sh"
+
 build_path_for_arch() {
   echo "$BUILD_ROOT/$1"
 }
@@ -24,10 +27,31 @@ helper_bin_for_arch() {
   echo "$(helper_products_for_arch "$1")/$MLX_TTS_HELPER_PRODUCT"
 }
 
+resolve_mlx_tts_dependencies() {
+  local arch="$1" attempt status log="$SWIFT_WORK_ROOT/mlx-resolve.log"
+  for attempt in 1 2; do
+    status=0
+    swift package --package-path "$MLX_TTS_HELPER_ROOT" \
+      --scratch-path "$(helper_build_path_for_arch "$arch")" resolve --force-resolved-versions \
+      > "$log" 2>&1 || status=$?
+    cat "$log" >&2
+    if ! cmp -s "$SWIFT_WORK_ROOT/mlx-lock" "$MLX_TTS_HELPER_ROOT/Package.resolved"; then
+      echo "ERROR: MLX package resolution changed Package.resolved" >&2
+      return 1
+    fi
+    if [[ "$status" -eq 0 || "$status" -ge 128 || "$attempt" -eq 2 ]] ||
+      ! grep -Eq "Failed to clone '.*' a second time, aborting" "$log"; then
+      return "$status"
+    fi
+    echo "Retrying MLX submodule checkout once [$arch]" >&2
+    sleep 2
+  done
+}
+
 build_mlx_tts_helper() {
   local arch="$1"
   shift
-  # Swift 6.3 needs Swift Build for Metal and --show-bin-path for its output directory.
+
   swift build --build-system swiftbuild \
     --package-path "$MLX_TTS_HELPER_ROOT" \
     -c "$BUILD_CONFIG" \
@@ -39,7 +63,14 @@ build_mlx_tts_helper() {
 }
 
 sparkle_framework_for_arch() {
-  echo "$(build_path_for_arch "$1")/$BUILD_CONFIG/Sparkle.framework"
+
+
+  local framework="$(build_path_for_arch "$1")/artifacts/sparkle/Sparkle/Sparkle.xcframework/macos-arm64_x86_64/Sparkle.framework"
+  if [[ ! -f "$framework/Sparkle" ]]; then
+    echo "ERROR: Required Sparkle.framework not found at $framework" >&2
+    return 1
+  fi
+  printf '%s\n' "$framework"
 }
 
 run_with_locked_swift_packages() {
@@ -241,6 +272,10 @@ prepare_swift_package_root() {
   ln -s "$ROOT_DIR/apps/macos/Tests" "$SWIFT_PACKAGE_ROOT/Tests"
   ln -s "$ROOT_DIR/apps/shared" "$SWIFT_PACKAGE_CONTAINER/apps/shared"
   ln -s "$ROOT_DIR/apps/swabble" "$SWIFT_PACKAGE_CONTAINER/apps/swabble"
+  if [[ "${OPENCLAW_IROH_NATIVE:-0}" == "1" ]]; then
+    mkdir -p "$SWIFT_PACKAGE_CONTAINER/crates"
+    ln -s "$ROOT_DIR/crates/openclaw-iroh-ffi" "$SWIFT_PACKAGE_CONTAINER/crates/openclaw-iroh-ffi"
+  fi
   MLX_TTS_HELPER_ROOT="$SWIFT_PACKAGE_CONTAINER/apps/macos-mlx-tts"
   mkdir -p "$MLX_TTS_HELPER_ROOT"
   cp "$ROOT_DIR/apps/macos-mlx-tts/Package.swift" "$MLX_TTS_HELPER_ROOT/Package.swift"
@@ -325,50 +360,9 @@ if committed_pins != snapshot_pins:
 PY
 }
 
-peekaboo_snapshot_image_devices() {
-  /usr/bin/python3 - "$PEEKABOO_SNAPSHOT_IMAGE" <<'PY'
-import os
-import plistlib
-import re
-import subprocess
-import sys
-
-target = os.path.realpath(sys.argv[1])
-info = subprocess.run(["hdiutil", "info", "-plist"], stdout=subprocess.PIPE)
-if info.returncode:
-    raise SystemExit(f"ERROR: hdiutil info failed with exit code {info.returncode}; cannot verify {target} is detached")
-for image in plistlib.loads(info.stdout).get("images", []):
-    image_path = image.get("image-path")
-    # Resolve both spellings across symlinks; the first whole disk owns the image.
-    if not image_path or os.path.realpath(image_path) != target:
-        continue
-    for entity in image.get("system-entities", []):
-        device = entity.get("dev-entry", "")
-        if re.fullmatch(r"/dev/disk[0-9]+", device):
-            print(device)
-            break
-    else:
-        raise SystemExit(f"ERROR: Peekaboo snapshot image has no whole-disk device: {image_path}")
-PY
-}
-
-detach_peekaboo_snapshot_image() {
-  local devices device
-  devices="$(peekaboo_snapshot_image_devices)" || return 1
-  [[ -n "$devices" ]] || return 0
-  while IFS= read -r device; do
-    hdiutil detach -quiet "$device" >/dev/null 2>&1 || true
-  done <<< "$devices"
-  devices="$(peekaboo_snapshot_image_devices)" || return 1
-  if [[ -n "$devices" ]]; then
-    echo "ERROR: Peekaboo snapshot image $PEEKABOO_SNAPSHOT_IMAGE is still attached; detach it with: hdiutil detach $(printf '%s' "$devices" | tr '\n' ' ')" >&2
-    return 1
-  fi
-}
-
 attach_peekaboo_snapshot() {
   local attempt=1 errors attach_status
-  # Busy hosts can fail attach with EAGAIN after creating devices.
+
   while [[ "$attempt" -le 3 ]]; do
     errors="$(hdiutil attach -readonly -nobrowse -mountpoint "$PEEKABOO_SNAPSHOT_MOUNT" "$PEEKABOO_SNAPSHOT_IMAGE" 2>&1 >/dev/null)" && attach_status=0 || attach_status=$?
     if [[ -n "$errors" ]]; then
@@ -376,7 +370,7 @@ attach_peekaboo_snapshot() {
     fi
     [[ "$attach_status" == 0 ]] && return 0
     if [[ "$errors" == *"Resource temporarily unavailable"* && "$attempt" -lt 3 ]]; then
-      detach_peekaboo_snapshot_image || return 1
+      detach_disk_image "$PEEKABOO_SNAPSHOT_IMAGE" || return 1
       sleep $((attempt * 2))
       attempt=$((attempt + 1))
     else
@@ -393,7 +387,7 @@ create_verified_peekaboo_snapshot() {
   mkdir -p "$PEEKABOO_SNAPSHOT_ROOT"
   PEEKABOO_SNAPSHOT_IMAGE="$PEEKABOO_SNAPSHOT_ROOT/Peekaboo.dmg"
   mkdir "$PEEKABOO_SNAPSHOT_MOUNT"
-  # -quiet suppresses failure stderr too; discard only routine stdout.
+
   hdiutil create -fs APFS -format UDRO \
     -srcfolder "$source_checkout" \
     -volname OpenClawPeekabooSnapshot \
@@ -528,16 +522,16 @@ cleanup_swift_architecture() {
   fi
   if [[ -d "$PEEKABOO_SNAPSHOT_MOUNT" ]]; then
     hdiutil detach -quiet "$PEEKABOO_SNAPSHOT_MOUNT" >/dev/null 2>&1 || {
-      # An unattached directory is safe to remove; a live mount must be retained.
+
       local mounts
       if ! mounts="$(mount)"; then
         cleanup_status=1
       elif printf '%s\n' "$mounts" | grep -F " on $PEEKABOO_SNAPSHOT_MOUNT (" >/dev/null; then
         cleanup_status=1
       fi
-      # A failed attach can leave the image's devices attached without a mount.
+
       if [[ -e "$PEEKABOO_SNAPSHOT_IMAGE" ]]; then
-        detach_peekaboo_snapshot_image || cleanup_status=1
+        detach_disk_image "$PEEKABOO_SNAPSHOT_IMAGE" || cleanup_status=1
       fi
     }
   fi
@@ -553,11 +547,11 @@ build_swift_architecture() {
   cd "$SWIFT_PACKAGE_ROOT"
   BUILD_PATH="$(build_path_for_arch "$arch")"
   echo "📦 Resolving Swift packages [$arch]"
-  # The reused scratch path still records local packages under the previous run's
-  # package root. A full resolve (any resolve with Peekaboo edited, or a stale
-  # originHash) drops pins it cannot reach and floats them, e.g. swift-cmark via
-  # OpenClawKit. Lock-file mode rebinds local packages, checks out exactly the
-  # committed pins and returns an interrupted run's edited Peekaboo to its pin.
+
+
+
+
+
   run_with_locked_swift_packages swift package --scratch-path "$BUILD_PATH" resolve --force-resolved-versions
   echo "🔒 Freezing authenticated Peekaboo sources in a read-only snapshot [$arch]"
   create_verified_peekaboo_snapshot "$BUILD_PATH" "$PEEKABOO_LOCKED_SOURCE_COMMIT"
@@ -565,10 +559,10 @@ build_swift_architecture() {
   swift package --scratch-path "$BUILD_PATH" resolve
   verify_snapshot_swift_lock
   patch_swiftpm_resource_lookups "$BUILD_PATH"
-  # SwiftPM compiles each dependency for its own floored platform (KeyboardShortcuts: macOS 12),
-  # and below macOS 13 the weak Clock.sleep(for:) specialization gets a smaller async frame.
-  # The linker coalesces bodies and frame descriptors separately, so mixed targets can pair a
-  # 128-byte body with a 112-byte descriptor. Compile every module for the app's minimum.
+
+
+
+
   local deployment_target
   deployment_target="$(/usr/libexec/PlistBuddy -c 'Print :LSMinimumSystemVersion' "$ROOT_DIR/apps/macos/Sources/OpenClaw/Resources/Info.plist")"
   local target_flags=(-Xswiftc -target -Xswiftc "$arch-apple-macosx$deployment_target")
@@ -590,6 +584,7 @@ build_swift_architecture() {
     echo "🔨 Building $MLX_TTS_HELPER_PRODUCT ($BUILD_CONFIG) [$arch]"
     local helper_lock="$MLX_TTS_HELPER_ROOT/Package.resolved"
     cp "$helper_lock" "$SWIFT_WORK_ROOT/mlx-lock"
+    resolve_mlx_tts_dependencies "$arch"
     build_mlx_tts_helper "$arch"
     build_mlx_tts_helper "$arch" --show-bin-path > "$SWIFT_WORK_ROOT/helper-products"
     cmp "$SWIFT_WORK_ROOT/mlx-lock" "$helper_lock" || {

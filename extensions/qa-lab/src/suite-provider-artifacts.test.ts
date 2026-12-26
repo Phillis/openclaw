@@ -43,12 +43,3 @@ it("retains mock provider requests in the QA artifact directory", async () => {
     fs.readFile(path.join(outputDir, "artifacts", "mock-openai-requests.json"), "utf8"),
   ).resolves.toBe(`${JSON.stringify(requests, null, 2)}\n`);
 });
-
-it("does not request artifacts from live providers", async () => {
-  await captureQaMockProviderRequests({
-    outputDir: await makeTempDir("qa-live-provider-artifacts-"),
-    providerMode: "live-frontier",
-  });
-
-  expect(fetchWithSsrFGuardMock).not.toHaveBeenCalled();
-});

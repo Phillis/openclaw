@@ -1,3 +1,4 @@
+import { isUtf8 } from "node:buffer";
 import { createHash } from "node:crypto";
 import fs from "node:fs/promises";
 import path from "node:path";
@@ -32,9 +33,11 @@ import {
 } from "./import-runs-state.js";
 import { appendMemoryWikiLog } from "./log.js";
 import {
+  decodeWikiPageUtf8,
   HUMAN_START_MARKER,
   HUMAN_END_MARKER,
   parseWikiMarkdown,
+  preserveHumanNotesBlock,
   renderWikiMarkdown,
   WIKI_RELATED_END_MARKER,
   WIKI_RELATED_START_MARKER,
@@ -108,13 +111,34 @@ async function loadConversations(exportInputPath: string): Promise<{
   conversations: Record<string, unknown>[];
 }> {
   const exportPath = path.resolve(exportInputPath);
-  const conversationsPath = exportPath.endsWith(".json")
-    ? exportPath
-    : path.join(exportPath, "conversations.json");
-  const raw = (
-    await readRegularFile({ filePath: await fs.realpath(conversationsPath) })
-  ).buffer.toString("utf8");
-  const parsed = JSON.parse(raw) as unknown;
+  const isDirectory = (await fs.stat(exportPath)).isDirectory();
+  const conversationsPath = isDirectory ? path.join(exportPath, "conversations.json") : exportPath;
+  let raw: Buffer;
+  try {
+    raw = (await readRegularFile({ filePath: await fs.realpath(conversationsPath) })).buffer;
+  } catch (cause) {
+    if (!isDirectory || asNullableRecord(cause)?.code !== "ENOENT") {
+      throw cause;
+    }
+    throw new Error(
+      `ChatGPT export directory is missing conversations.json: ${exportPath}. Unzip the export and pass --export the folder that contains conversations.json, then retry the import.`,
+      { cause },
+    );
+  }
+  if (!isUtf8(raw)) {
+    throw new Error(
+      `ChatGPT conversations export must be valid UTF-8: ${conversationsPath}. Download a fresh ChatGPT export and retry the import.`,
+    );
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw.toString("utf8").replace(/^\uFEFF/, ""));
+  } catch (cause) {
+    throw new Error(
+      `ChatGPT conversations export is not valid JSON: ${conversationsPath}. Download a fresh ChatGPT export and retry the import.`,
+      { cause },
+    );
+  }
   const conversations = Array.isArray(parsed)
     ? parsed
     : Object.values(asNullableRecord(parsed) ?? {}).find(Array.isArray);
@@ -145,7 +169,7 @@ function cleanMessageText(value: string): string {
       return trimmed;
     }
     if (part?.content_type === "text" && typeof part.text === "string") {
-      return normalizeWhitespace(part.text);
+      return part.text.trim();
     }
     if (part?.content_type === "image_asset_pointer") {
       return "";
@@ -453,7 +477,6 @@ function renderConversationPage(record: ChatGptConversationRecord): string {
   });
 }
 
-const HUMAN_BLOCK_PATTERN = new RegExp(`${HUMAN_START_MARKER}[\\s\\S]*?${HUMAN_END_MARKER}`);
 const RELATED_BLOCK_BODY_PATTERN = new RegExp(
   `${WIKI_RELATED_START_MARKER}\\n?([\\s\\S]*?)\\n?${WIKI_RELATED_END_MARKER}`,
 );
@@ -464,12 +487,7 @@ function preserveExistingPageBlocks(rendered: string, existing: string): string 
   }
   const parsedExisting = parseWikiMarkdown(existing);
   const parsedRendered = parseWikiMarkdown(rendered);
-  let nextBody = parsedRendered.body;
-
-  const humanBlock = parsedExisting.body.match(HUMAN_BLOCK_PATTERN)?.[0];
-  if (humanBlock) {
-    nextBody = nextBody.replace(HUMAN_BLOCK_PATTERN, () => humanBlock);
-  }
+  let nextBody = preserveHumanNotesBlock(parsedRendered.body, parsedExisting.body);
 
   const relatedBody = parsedExisting.body.match(RELATED_BLOCK_BODY_PATTERN)?.[1]?.trim();
   if (relatedBody) {
@@ -518,8 +536,6 @@ const MACHINE_RELATED_BLOCK_PATTERN = new RegExp(
 );
 
 function hashChatGptImportContent(content: string): string {
-  // The compiler owns the exact separator and Related block, but not any
-  // suffix bytes after it. Keep those bytes visible to rollback comparisons.
   const importOwnedContent = content.replace(MACHINE_RELATED_BLOCK_PATTERN, "");
   return createHash("sha256").update(importOwnedContent, "utf8").digest("hex");
 }
@@ -533,8 +549,6 @@ async function writeTrackedImportPage(params: {
   record: ChatGptImportRunRecord;
 }): Promise<void> {
   const absolutePath = path.join(params.vaultRoot, params.relativePath);
-  // Hash the exact import-owned bytes before writing. A later compile must not
-  // let a concurrent user save become the recorded rollback baseline.
   const contentHash = hashChatGptImportContent(params.rendered);
   await fs.mkdir(path.dirname(absolutePath), { recursive: true });
   if (!params.existing) {
@@ -562,10 +576,10 @@ export async function importChatGptConversations(params: {
   nowMs?: number;
 }) {
   return await withMemoryWikiVaultMutation(params.config.vault.path, async () => {
-    await initializeMemoryWikiVault(params.config, { nowMs: params.nowMs });
     const { exportPath, conversationsPath, conversations } = await loadConversations(
       params.exportPath,
     );
+    await initializeMemoryWikiVault(params.config, { nowMs: params.nowMs });
     const records = conversations
       .map((conversation) => toConversationRecord(conversation, conversationsPath))
       .filter((entry): entry is ChatGptConversationRecord => entry !== null)
@@ -574,11 +588,12 @@ export async function importChatGptConversations(params: {
     const operations = new Map<string, ChatGptImportOperation>();
     let runId: string | undefined;
     const nowIso = resolveMemoryWikiTimestamp(params.nowMs);
+    let createdCount = 0;
+    let updatedCount = 0;
     const importPlans: Array<{
       relativePath: string;
       existing: string;
       rendered: string;
-      operation: ChatGptImportOperation;
     }> = [];
 
     for (const record of records) {
@@ -586,8 +601,9 @@ export async function importChatGptConversations(params: {
       const absolutePath = path.join(params.config.vault.path, record.pagePath);
       const existing = await readExistingWikiPage(
         async () =>
-          (await readRegularFile({ filePath: await fs.realpath(absolutePath) })).buffer.toString(
-            "utf8",
+          decodeWikiPageUtf8(
+            (await readRegularFile({ filePath: await fs.realpath(absolutePath) })).buffer,
+            absolutePath,
           ),
         (error) => asNullableRecord(error)?.code === "ENOENT",
       );
@@ -595,17 +611,20 @@ export async function importChatGptConversations(params: {
       const operation: ChatGptImportOperation =
         existing === stabilized ? "skip" : existing ? "update" : "create";
       operations.set(record.pagePath, operation);
-      importPlans.push({
-        relativePath: record.pagePath,
-        existing,
-        rendered: stabilized,
-        operation,
-      });
+      if (operation === "skip") {
+        continue;
+      }
+      if (operation === "create") {
+        createdCount += 1;
+      } else {
+        updatedCount += 1;
+      }
+      if (!params.dryRun) {
+        importPlans.push({ relativePath: record.pagePath, existing, rendered: stabilized });
+      }
     }
 
-    const createdCount = importPlans.filter((plan) => plan.operation === "create").length;
-    const updatedCount = importPlans.filter((plan) => plan.operation === "update").length;
-    const skippedCount = importPlans.length - createdCount - updatedCount;
+    const skippedCount = records.length - createdCount - updatedCount;
     const changedCount = createdCount + updatedCount;
     let indexUpdatedFiles: string[] = [];
 
@@ -640,9 +659,6 @@ export async function importChatGptConversations(params: {
       };
 
       for (const plan of importPlans) {
-        if (plan.operation === "skip") {
-          continue;
-        }
         await writeTrackedImportPage({
           vaultRoot: params.config.vault.path,
           runDir: importRunDir,
@@ -760,8 +776,6 @@ async function classifyRecoverySlots(params: {
       params.vaultRoot,
       path.join(params.runRoot.rootDir, slot.contentRelativePath),
     );
-    // Once reported, recovery evidence is operator-owned. Retries must not
-    // reclassify or remove it even if its contents later change.
     if (entry.recoveryPaths?.includes(recoveryPath)) {
       continue;
     }
@@ -910,13 +924,9 @@ export async function rollbackChatGptImportRun(params: {
           );
         }
       }
-      // The store commits path rows before this meta fence. It does not claim
-      // host power-loss ordering beyond process-restart recovery.
       record.rollbackTargetsFinalizedAt = new Date().toISOString();
       await getMemoryWikiImportRunStateStore().write(vaultRoot, record);
     }
-    // Finalization rebuilds derived artifacts without rewriting source pages.
-    // A normal later compile may refresh machine-managed Related blocks.
     const compile = await compileMemoryWikiVault(params.config, {
       sourcePageWrites: "preserve",
     });
@@ -948,5 +958,3 @@ export async function rollbackChatGptImportRun(params: {
     };
   });
 }
-
-/* oxlint-disable max-lines -- TODO: split this grandfathered oversized file. */

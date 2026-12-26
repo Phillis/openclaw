@@ -22,11 +22,11 @@ import { resolveDefaultTelegramAccountId, resolveTelegramAccountConfig } from ".
 import { withTelegramApiErrorLogging } from "./api-logging.js";
 import { normalizeAllowFrom, resolveTelegramEffectiveDmPolicy } from "./bot-access.js";
 import { resolveTelegramInboundBody } from "./bot-message-context.body.js";
-import {
-  buildTelegramInboundContextPayload,
-  loadTelegramMessageContextSessionRuntime,
-} from "./bot-message-context.session.js";
-import type { BuildTelegramMessageContextParams } from "./bot-message-context.types.js";
+import { buildTelegramInboundContextPayload } from "./bot-message-context.session.js";
+import type {
+  BuildTelegramMessageContextParams,
+  TelegramMessageContextOptions,
+} from "./bot-message-context.types.js";
 import {
   buildTypingThreadParams,
   extractTelegramForumFlag,
@@ -37,9 +37,11 @@ import {
 } from "./bot/helpers.js";
 import {
   applyTelegramTargetSession,
+  hasTelegramDmThreadSession,
   resolveTelegramConversationRoute,
 } from "./conversation-route.js";
 import { enforceTelegramDmAccess } from "./dm-access.js";
+import { isTelegramForumTopicTitleUpdate } from "./forum-service-message.js";
 import { resolveTelegramForumTopicMetadata } from "./forum-topic-metadata.js";
 import { evaluateTelegramGroupBaseAccess } from "./group-access.js";
 import { resolveTelegramNativeCommandAdmission } from "./ingress.js";
@@ -51,6 +53,7 @@ import {
   resolveTelegramReactionVariant,
   resolveTelegramStatusReactionEmojis,
 } from "./status-reaction-variants.js";
+import { resolveTelegramDirectTopicNameCacheScope } from "./topic-name-cache.js";
 
 export type {
   BuildTelegramMessageContextParams,
@@ -89,10 +92,10 @@ export type TelegramMessageContext = {
   sendTyping: () => Promise<void>;
   sendRecordVoice: () => Promise<void>;
   sendChatActionHandler: BuildTelegramMessageContextParams["sendChatActionHandler"];
-  initialTypingCueSent?: boolean;
   ackReactionPromise: Promise<boolean> | null;
   statusReactionController: TelegramStatusReactionController | null;
   accountId: string;
+  pluginCommandDispatch?: TelegramMessageContextOptions["pluginCommandDispatch"];
 };
 
 export const buildTelegramMessageContext = async ({
@@ -103,6 +106,8 @@ export const buildTelegramMessageContext = async ({
   replyMedia = [],
   replyChain = [],
   promptContext = [],
+  resolveSenderMedia,
+  resolveBufferedReplyMedia,
   storeAllowFrom,
   options,
   bot,
@@ -146,20 +151,22 @@ export const buildTelegramMessageContext = async ({
       : undefined;
   const replyThreadId = threadSpec.id;
   const dmThreadId = threadSpec.scope === "dm" ? threadSpec.id : undefined;
-  let topicName: string | undefined;
-  let isBotOwnedThread = false;
-  if (isForum && resolvedThreadId != null) {
-    const topicRuntime = await loadTelegramMessageContextSessionRuntime(sessionRuntime);
-    const topicNameCacheScope = topicRuntime.resolveStorePath(cfg.session?.store, {
+  const resolveTopicMetadata = async (threadId: number, direct = false) => {
+    const topicRuntime = sessionRuntime;
+    let scope = topicRuntime.resolveStorePath(cfg.session?.store, {
       agentId:
         ownerAgentId?.trim() ||
         resolveTelegramAccountOwnerAgentId({ cfg, accountId: account.accountId }),
     });
-    const topic = await resolveTelegramForumTopicMetadata({
-      msg,
-      threadId: resolvedThreadId,
-      scope: topicNameCacheScope,
-    });
+    if (direct) {
+      scope = resolveTelegramDirectTopicNameCacheScope(scope, account.accountId);
+    }
+    return resolveTelegramForumTopicMetadata({ msg, threadId, scope });
+  };
+  let topicName: string | undefined;
+  let isBotOwnedThread = false;
+  if (isForum && resolvedThreadId != null) {
+    const topic = await resolveTopicMetadata(resolvedThreadId);
     topicName = topic.topicName;
     isBotOwnedThread = primaryCtx.me?.id !== undefined && topic.creatorUserId === primaryCtx.me.id;
   }
@@ -219,7 +226,8 @@ export const buildTelegramMessageContext = async ({
   const hasGroupAllowOverride = groupAllowOverride !== undefined;
   const senderUsername = msg.from?.username ?? "";
   const commandAuthorizedByConfig = await resolveTelegramNativeCommandAdmission({
-    msg,
+    // A joined forward burst drops forward_origin; its originals still carry it.
+    msg: options?.bufferedMessages?.find((m) => m.forward_origin) ?? msg,
     nativeCommandNames,
     botUsername: primaryCtx.me?.username,
     cfg,
@@ -297,16 +305,29 @@ export const buildTelegramMessageContext = async ({
     return null;
   }
 
+  if (
+    !isGroup &&
+    threadSpec.scope === "dm" &&
+    dmThreadId != null &&
+    (msg.is_topic_message === true || isTelegramForumTopicTitleUpdate(msg))
+  ) {
+    const topic = await resolveTopicMetadata(dmThreadId, true);
+    topicName = topic.topicName;
+  }
+
+  const botHasTopicsEnabled =
+    (threadSpec.scope === "dm" &&
+      (msg.is_topic_message === true || isTelegramForumTopicTitleUpdate(msg))) ||
+    resolveTelegramBotHasTopicsEnabled(primaryCtx.me);
   route = applyTelegramTargetSession({
     cfg,
     route,
+    bindingMode,
     chatId,
     isGroup,
     senderId,
     dmThreadId,
-    botHasTopicsEnabled:
-      (threadSpec.scope === "dm" && msg.is_topic_message === true) ||
-      resolveTelegramBotHasTopicsEnabled(primaryCtx.me),
+    botHasTopicsEnabled,
   });
   const { sessionKey } = route;
   const activationOverride = await resolveGroupActivation({
@@ -315,8 +336,6 @@ export const buildTelegramMessageContext = async ({
     cfg,
   });
   const baseRequireMention = resolveGroupRequireMention(chatId, cfg);
-  // Persisted session activation intentionally interleaves topic and group config.
-  // ScopeTree resolves config only, so this precedence remains session-owned here.
   const configuredGroupRequireMention = firstDefined(
     topicConfig?.requireMention,
     activationOverride,
@@ -398,28 +417,27 @@ export const buildTelegramMessageContext = async ({
       });
       return null;
     }
-    logVerbose(
-      `telegram: using configured ACP binding for ${bindingMode.binding.record.conversation.conversationId} -> ${bindingMode.sessionKey}`,
-    );
   }
 
-  // Send the first typing cue before expensive context/session construction,
-  // but only after intake has accepted the message as a non-room-event turn.
-  const initialTypingCueSent = bodyResult.inboundEventKind !== "room_event";
-  if (initialTypingCueSent) {
-    void sendTyping().catch((err: unknown) => {
-      logVerbose(`telegram early typing cue failed for chat ${chatId}: ${String(err)}`);
-    });
-  }
-
+  const senderMedia =
+    isGroup && requireMention && bodyResult.effectiveWasMentioned && !bodyResult.commandSource
+      ? await resolveSenderMedia?.()
+      : undefined;
   const { ctxPayload, skillFilter, turn } = await buildTelegramInboundContextPayload({
     ...inboundContext,
+    ...(senderMedia ? { allMedia: [...allMedia, ...senderMedia.media] } : {}),
     conversationAvatar: resolveDirectAvatar?.(primaryCtx, cfg),
     replyMedia,
     replyChain,
-    promptContext,
+    resolveBufferedReplyMedia,
+    promptContext: senderMedia?.promptContext ?? promptContext,
     isForum,
     dmThreadId,
+    dmThreadHasOwnSession: hasTelegramDmThreadSession({
+      bindingMode,
+      dmThreadId,
+      botHasTopicsEnabled,
+    }),
     route,
     bodyResult,
     historyLimit,
@@ -429,6 +447,14 @@ export const buildTelegramMessageContext = async ({
     topicName,
     sessionRuntime,
   });
+  if (options?.cancelledQueuedCount) {
+    ctxPayload.CommandCancelledQueuedCount = options.cancelledQueuedCount;
+  }
+  if (options?.directUserMessage && ctxPayload.InboundEventKind === "user_request") {
+    const { markDirectChannelUserMessage } =
+      await import("openclaw/plugin-sdk/session-transcript-runtime");
+    markDirectChannelUserMessage(ctxPayload);
+  }
   const ackReaction = resolveAckReaction(cfg, route.agentId, {
     channel: "telegram",
     accountId: account.accountId,
@@ -453,10 +479,7 @@ export const buildTelegramMessageContext = async ({
     statusReactionsConfig?.enabled === true &&
     shouldSendAckReaction;
   const resolvedStatusReactionEmojis = statusReactionsEnabled
-    ? resolveTelegramStatusReactionEmojis({
-        initialEmoji: ackReaction,
-        overrides: undefined,
-      })
+    ? resolveTelegramStatusReactionEmojis(ackReaction)
     : null;
   const statusReactionVariantsByEmoji = resolvedStatusReactionEmojis
     ? buildTelegramStatusReactionVariants(resolvedStatusReactionEmojis)
@@ -557,9 +580,11 @@ export const buildTelegramMessageContext = async ({
     sendTyping,
     sendRecordVoice,
     sendChatActionHandler,
-    initialTypingCueSent,
     ackReactionPromise,
     statusReactionController,
     accountId: account.accountId,
+    ...(options?.pluginCommandDispatch
+      ? { pluginCommandDispatch: options.pluginCommandDispatch }
+      : {}),
   };
 };

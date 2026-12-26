@@ -1,23 +1,48 @@
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { mockProcessPlatform } from "../../test-utils/vitest-spies.js";
-const { census, definitelyDead, directory, readStat, darwinCommand, nativeDarwinCensus } =
+const { census, definitelyDead, directory, readStat, readlink, darwinCommand, nativeDarwinCensus } =
   vi.hoisted(() => ({
     census: vi.fn(),
     nativeDarwinCensus: vi.fn(),
     definitelyDead: vi.fn(),
     directory: vi.fn(),
     readStat: vi.fn(),
+    readlink: vi.fn(),
     darwinCommand: vi.fn(),
   }));
 vi.mock("../darwin-process-inspection.js", async (importOriginal) => ({
   ...(await importOriginal<typeof import("../darwin-process-inspection.js")>()),
   readDarwinProcessCensus: nativeDarwinCensus,
 }));
-vi.mock("node:child_process", () => ({ spawnSync: census, execFile: vi.fn() }));
-vi.mock("node:fs", () => ({ readdirSync: directory, readFileSync: readStat }));
-vi.mock("../../shared/pid-alive.js", () => ({ isPidDefinitelyDead: definitelyDead }));
+vi.mock("node:child_process", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("node:child_process")>()),
+  spawnSync: census,
+  execFile: vi.fn(),
+}));
+vi.mock("node:fs", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("node:fs")>()),
+  readdirSync: directory,
+  readFileSync: readStat,
+  readlinkSync: readlink,
+}));
+vi.mock("node:fs/promises", () => ({
+  default: {
+    readdir: async (file: string) => directory(file),
+    readFile: async (file: string, encoding: string) => readStat(file, encoding),
+    readlink: async (file: string) => readlink(file),
+  },
+}));
+vi.mock("../../shared/pid-alive.js", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../../shared/pid-alive.js")>()),
+  isPidDefinitelyDead: definitelyDead,
+  isPidDefinitelyDeadAsync: async (pid: number) => definitelyDead(pid),
+}));
 import {
+  findEscapedDescendants,
   hasLiveOwnedProcessGroupMembers,
+  isProcessGroupGoneByCensus,
+  isProcessGroupGoneByCensusAsync,
+  readLinuxProcessGroupMembersAsync,
   readProcessGroupMembers,
 } from "./service-child-group-ownership.js";
 
@@ -54,6 +79,7 @@ beforeEach(() => {
   rows = new Map([[owner, stat(owner, owner)]]);
   commands = new Map([[owner, "openclaw-doctor\0"]]);
   identities = new Map();
+  readlink.mockReset().mockImplementation(() => String(owner));
   directory.mockReset().mockImplementation(() => ["self", ...Array.from(rows.keys(), String)]);
   readStat.mockReset().mockImplementation((file: string) => {
     const match = /^\/proc\/(\d+)\/(stat|cmdline|status)$/.exec(file);
@@ -69,29 +95,24 @@ beforeEach(() => {
 });
 afterEach(() => {
   vi.restoreAllMocks();
-  if (bunDescriptor) {
-    Object.defineProperty(process.versions, "bun", bunDescriptor);
-  } else {
-    Reflect.deleteProperty(process.versions, "bun");
-  }
-  if (getuidDescriptor) {
-    Object.defineProperty(process, "getuid", getuidDescriptor);
-  } else {
-    Reflect.deleteProperty(process, "getuid");
+  for (const [target, key, descriptor] of [
+    [process.versions, "bun", bunDescriptor],
+    [process, "getuid", getuidDescriptor],
+  ] as const) {
+    if (descriptor) {
+      Object.defineProperty(target, key, descriptor);
+    } else {
+      Reflect.deleteProperty(target, key);
+    }
   }
 });
 
 const foreignPid = owner + 1;
+const unusualName = "worker ) (with\nname";
 const gone = Object.assign(new Error("gone"), { code: "ENOENT" });
 const denied = Object.assign(new Error("denied"), { code: "EACCES" });
 it.each([
-  [
-    "uninterruptible member",
-    foreignPid,
-    stat(foreignPid, owner, "D", "worker ) (with\nname"),
-    true,
-    false,
-  ],
+  ["uninterruptible member", foreignPid, stat(foreignPid, owner, "D", unusualName), true, false],
   ["live zombie threads", foreignPid, stat(foreignPid, owner, "Z"), true, false],
   ["dead zombie", foreignPid, stat(foreignPid, owner, "Z"), false, true],
   ["foreign group", foreignPid, stat(foreignPid, foreignPid), false, false],
@@ -119,36 +140,73 @@ it.each([
   }
 });
 
-it("does not report an empty Linux group after its existing census budget expires", () => {
+const targetGroup = foreignPid + 10;
+it.each([
+  ["live member", stat(foreignPid, targetGroup, "S"), false, false, false],
+  ["zombie with live threads", stat(foreignPid, targetGroup, "Z"), false, true, false],
+  ["dead zombie only", stat(foreignPid, targetGroup, "Z"), true, true, true],
+  ["member of another group only", stat(foreignPid, foreignPid, "S"), false, false, true],
+  ["unreadable member row", denied, false, false, false],
+] as const)(
+  "confirms a denied group probe from the Linux census: %s",
+  async (_name, row, dead, checksLiveness, expected) => {
+    rows.set(foreignPid, row);
+    definitelyDead.mockReturnValue(dead);
+    for (const observe of [isProcessGroupGoneByCensus, isProcessGroupGoneByCensusAsync]) {
+      definitelyDead.mockClear();
+      expect(await observe(targetGroup)).toBe(expected);
+      expect(definitelyDead).toHaveBeenCalledTimes(checksLiveness ? 1 : 0);
+      expect(census).not.toHaveBeenCalled();
+    }
+  },
+);
+
+it("keeps a group alive when /proc is not this PID namespace's or the census fails", async () => {
+  readlink.mockReturnValue("1");
+  expect(isProcessGroupGoneByCensus(targetGroup)).toBe(false);
+  expect(await isProcessGroupGoneByCensusAsync(targetGroup)).toBe(false);
+  expect(directory).not.toHaveBeenCalled();
+  readlink.mockImplementation(() => {
+    throw denied;
+  });
+  expect(isProcessGroupGoneByCensus(targetGroup)).toBe(false);
+  expect(await isProcessGroupGoneByCensusAsync(targetGroup)).toBe(false);
+  readlink.mockReturnValue(String(owner));
+  directory.mockImplementation(() => {
+    throw denied;
+  });
+  expect(isProcessGroupGoneByCensus(targetGroup)).toBe(false);
+  expect(await isProcessGroupGoneByCensusAsync(targetGroup)).toBe(false);
+});
+
+it("does not report an empty Linux group after its existing census budget expires", async () => {
   let now = 0;
+  let budget = 50;
   vi.spyOn(Date, "now").mockImplementation(() => now);
   readStat.mockImplementation(() => {
-    now = 51;
+    now = budget + 1;
     return stat(owner, owner);
   });
-  expect(() => [...readProcessGroupMembers(50)]).toThrow(
-    new Error(
-      `Process group census exceeded its deadline after reading PID ${owner} (elapsed=51ms, budget=50ms)`,
-    ),
-  );
-  now = 0;
   expect(hasLiveOwnedProcessGroupMembers(50)).toBeUndefined();
+  now = 0;
+  await expect(readLinuxProcessGroupMembersAsync(50).next()).rejects.toThrow(
+    "Process group census exceeded its deadline",
+  );
+  budget = 1_000;
+  for (const observe of [isProcessGroupGoneByCensus, isProcessGroupGoneByCensusAsync]) {
+    now = 0;
+    expect(await observe(targetGroup)).toBe(false);
+  }
   expect(census).not.toHaveBeenCalled();
 });
 
-it.each([
-  ["malformed stat", "private command content", `malformed stat for PID ${owner}`],
-  [
-    "PID mismatch",
-    stat(owner + 1, owner),
-    `stat PID mismatch for PID ${owner} (stat PID=${owner + 1})`,
-  ],
-])("identifies Linux census %s without exposing stat contents", (_name, row, reason) => {
-  rows.set(owner, row);
-  expect(() => [...readProcessGroupMembers(50)]).toThrow(
-    new Error(`Process group census is unavailable: ${reason}`),
-  );
-  expect(hasLiveOwnedProcessGroupMembers(50)).toBeUndefined();
+it("continues the Linux census past a process reaped during its stat read", () => {
+  rows.set(foreignPid, stat(foreignPid, -1, "X", "true", 0));
+  const child = foreignPid + 1;
+  rows.set(child, stat(child, owner));
+  expect(hasLiveOwnedProcessGroupMembers()).toBe(true);
+  rows.delete(child);
+  expect(hasLiveOwnedProcessGroupMembers()).toBe(false);
 });
 
 const ownerRow = { pid: owner, pgid: owner, state: "S" };
@@ -179,15 +237,122 @@ it.each([
     expect(hasLiveOwnedProcessGroupMembers()).toBe(expected);
     expect(directory).not.toHaveBeenCalled();
     expect(readStat).not.toHaveBeenCalled();
-    expect(census).not.toHaveBeenCalled();
+    expect(census).toHaveBeenCalledOnce();
   },
 );
 
+it("confirms a lone Darwin group owner without inspecting unrelated processes", () => {
+  mockProcessPlatform("darwin");
+  census.mockReturnValue({ status: 0, stdout: `${owner}\n` });
+  expect(hasLiveOwnedProcessGroupMembers()).toBe(false);
+  expect(nativeDarwinCensus).not.toHaveBeenCalled();
+});
+
+it("checks escaped Darwin descendants against current parent and group membership", () => {
+  const root = owner + 1;
+  const escaped = owner + 2;
+  const helper = owner + 3;
+  const unrelated = owner + 4;
+  const nested = owner + 5;
+  const returned = owner + 6;
+  darwinCensus([
+    ownerRow,
+    { pid: root, ppid: owner, pgid: owner, state: "S" },
+    { pid: helper, ppid: owner, pgid: owner, state: "S" },
+    { pid: escaped, ppid: root, pgid: escaped, state: "S" },
+    { pid: nested, ppid: escaped, pgid: escaped, state: "S" },
+    { pid: unrelated, ppid: helper, pgid: unrelated, state: "S" },
+    { pid: returned, ppid: root, pgid: owner, state: "S" },
+  ]);
+  for (const pids of [[owner, root, helper], [escaped, unrelated, returned], [nested], []]) {
+    census.mockReturnValueOnce({ status: pids.length ? 0 : 1, stdout: pids.join("\n") });
+  }
+  expect(findEscapedDescendants(root)).toEqual([{ pid: escaped }, { pid: nested }]);
+  expect(nativeDarwinCensus).toHaveBeenCalledExactlyOnceWith(expect.any(Number), [
+    owner,
+    root,
+    helper,
+    escaped,
+    unrelated,
+    returned,
+    nested,
+  ]);
+});
+
+it.each([
+  ["parent lookup", 1_900, 0, 100],
+  ["native validation", 1_900, 0, 100],
+  ["parent lookup", 2_000, 0, null],
+  ["native validation", 2_000, 0, null],
+  ["parent lookup", 1_999.5, 0, null],
+  ["parent lookup", 1_900, 100, 100],
+] as const)(
+  "shares Darwin discovery time with fallback after %s (%i + %i ms)",
+  (failure, elapsed, fallbackElapsed, expectedTimeout) => {
+    mockProcessPlatform("darwin");
+    const root = owner + 1;
+    const escaped = owner + 2;
+    const helper = owner + 3;
+    const unrelated = owner + 4;
+    let now = 0;
+    vi.spyOn(performance, "now").mockImplementation(() => now);
+    nativeDarwinCensus.mockImplementation(() => {
+      now = elapsed;
+      throw new Error("native validation failed");
+    });
+    census.mockImplementation((bin: string, args: string[]) => {
+      if (bin === "/bin/ps") {
+        now += fallbackElapsed;
+        return {
+          status: 0,
+          stdout: [
+            `${owner} 1 ${owner} S anchor`,
+            `${root} ${owner} ${owner} S node root`,
+            `${escaped} ${root} ${escaped} S node escaped`,
+            `${helper} ${owner} ${helper} S helper`,
+            `${unrelated} ${helper} ${unrelated} S unrelated`,
+          ].join("\n"),
+        };
+      }
+      if (args[1] === "-g") {
+        return { status: 0, stdout: `${owner}\n${root}` };
+      }
+      if (failure === "parent lookup") {
+        now = elapsed;
+        return { error: new Error("parent lookup failed") };
+      }
+      return args[2] === String(root)
+        ? { status: 0, stdout: String(escaped) }
+        : { status: 1, stdout: "" };
+    });
+
+    expect(findEscapedDescendants(root)).toEqual(
+      expectedTimeout !== null && elapsed + fallbackElapsed < 2_000
+        ? [{ pid: escaped, command: "node escaped" }]
+        : undefined,
+    );
+    const fallbackCalls = census.mock.calls.filter(([bin]) => bin === "/bin/ps");
+    expect(fallbackCalls.map((call) => call[2].timeout)).toEqual(
+      expectedTimeout === null ? [] : [expectedTimeout],
+    );
+  },
+);
+
+it("keeps unavailable Darwin descendants distinct from an empty owned group", () => {
+  mockProcessPlatform("darwin");
+  census.mockReturnValue({ error: new Error("process discovery unavailable") });
+  expect(findEscapedDescendants(owner + 1)).toBeUndefined();
+  census.mockReturnValue({ status: 0, stdout: "" });
+  expect(findEscapedDescendants(owner + 1)).toBeUndefined();
+  census.mockReturnValue({ status: 0, stdout: String(owner) });
+  expect(findEscapedDescendants(owner + 1)).toEqual([]);
+});
+
 it("preserves Linux command argument boundaries and process ancestry in command mode", () => {
   const argv = ["node", "/app with spaces/openclaw.mjs", "doctor", "--profile", "two words"];
-  rows.set(owner, stat(owner, owner + 1, "S", "worker ) (with\nname", owner + 2));
+  rows.set(owner, stat(owner, owner + 1, "S", unusualName, owner + 2));
   commands.set(owner, `${argv.join("\0")}\0`);
-  expect([...readProcessGroupMembers(1_000, { readDarwinCommand: darwinCommand })]).toEqual([
+  expect(inspect()).toEqual([
     { pid: owner, pgid: owner + 1, state: "S", command: { ppid: owner + 2, argv } },
   ]);
 });
@@ -257,9 +422,7 @@ it("does not turn native Darwin inspection failures into an empty census", () =>
   darwinCommand.mockImplementation(() => {
     throw new Error("native process inspection unavailable");
   });
-  expect(() => [...readProcessGroupMembers(1_000, { readDarwinCommand: darwinCommand })]).toThrow(
-    "native process inspection unavailable",
-  );
+  expect(inspect).toThrow("native process inspection unavailable");
 });
 
 it("uses the native census in Darwin Bun when sandboxed ps cannot execute", () => {
@@ -271,7 +434,7 @@ it("uses the native census in Darwin Bun when sandboxed ps cannot execute", () =
   ]);
   expect(hasLiveOwnedProcessGroupMembers()).toBe(false);
   darwinCommand.mockReturnValue({ argv: ["openclaw", "doctor"] });
-  expect([...readProcessGroupMembers(1000, { readDarwinCommand: darwinCommand })]).toEqual([
+  expect(inspect()).toEqual([
     {
       pid: owner,
       pgid: owner,

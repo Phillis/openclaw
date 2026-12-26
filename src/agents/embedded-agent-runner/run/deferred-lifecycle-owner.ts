@@ -5,6 +5,9 @@ import {
   createDiagnosticEmbeddedRunOwner,
   type DiagnosticEmbeddedRunOwner,
 } from "../../../logging/diagnostic-run-activity.js";
+import type { ReplyOperation } from "../../../sessions/session-controller.contracts.js";
+import { getCurrentSessionControllerOwner } from "../../../sessions/session-controller.lifecycle.js";
+import { assertSessionControllerOperation } from "../../../sessions/session-controller.state.js";
 import {
   createAgentRunDirectAbortError,
   createAgentRunRestartAbortError,
@@ -12,19 +15,14 @@ import {
 } from "../../run-termination.js";
 import { log } from "../logger.js";
 import type { EmbeddedAgentQueueHandle } from "../run-state.js";
-import { clearActiveEmbeddedRun, setActiveEmbeddedRun } from "../runs.js";
+import { detachActiveEmbeddedRun, attachActiveEmbeddedRun } from "../runs.js";
 import { flushEmbeddedAttemptTrajectoryRecorder } from "./attempt-trajectory-flush.js";
-
-type DeferredTrajectoryRecorder = {
-  recordEvent: (type: string, data?: Record<string, unknown>) => void;
-  flush: () => Promise<void>;
-  describeFlushState: () => string | undefined;
-};
 
 export type DeferredEmbeddedRunLifecycleOwner = {
   beginRetryWait: (
     deadlineAtMs: number,
     signal: AbortSignal,
+    wait?: { rateLimitStopMessage?: string },
   ) => ((completed?: boolean) => void) | undefined;
   complete: () => Promise<void>;
   discard: () => void | Promise<void>;
@@ -40,7 +38,11 @@ export function createEmbeddedAttemptDeferredLifecycleOwner(params: {
   diagnosticOwner: DiagnosticEmbeddedRunOwner;
   isCurrent: () => boolean;
   onRetryWaitCompleted: () => void;
-  trajectoryRecorder: DeferredTrajectoryRecorder | null;
+  trajectoryRecorder: {
+    recordEvent: (type: string, data?: Record<string, unknown>) => void;
+    flush: () => Promise<void>;
+    describeFlushState: () => string | undefined;
+  } | null;
   clearActiveRun: () => void;
 }): EmbeddedAttemptDeferredLifecycleOwner {
   let pending: typeof params | undefined = params;
@@ -50,8 +52,6 @@ export function createEmbeddedAttemptDeferredLifecycleOwner(params: {
     closeRetryWait?.();
     closeRetryWait = undefined;
   };
-  // Settlement drops the owner's callbacks: a retained abort reason can keep this
-  // closure reachable after its attempt ends.
   const releaseActiveRun = (owner: typeof params) => {
     try {
       owner.clearActiveRun();
@@ -72,16 +72,16 @@ export function createEmbeddedAttemptDeferredLifecycleOwner(params: {
         })
       : Promise.resolve();
   return {
-    beginRetryWait: (deadlineAtMs, signal) => {
+    beginRetryWait: (deadlineAtMs, signal, wait) => {
       if (!pending) {
         return undefined;
       }
-      // Preserve diagnostic progress before a potentially long retry backoff.
       void flushTrajectory(pending);
       releaseRetryWait();
       const close = beginDiagnosticRetryWait({
         owner: pending.diagnosticOwner,
         deadlineAtMs,
+        rateLimitStopMessage: wait?.rateLimitStopMessage,
         signal,
         assertCurrent: () => {
           if (!pending?.isCurrent()) {
@@ -126,7 +126,6 @@ export function createEmbeddedAttemptDeferredLifecycleOwner(params: {
         if (owner.trajectoryRecorder && sessionEndData) {
           owner.trajectoryRecorder.recordEvent("session.ended", sessionEndData);
         }
-        // Successful attempts keep their diagnostic prefix for this terminal batch.
         await flushTrajectory(owner);
       } finally {
         sessionEndData = undefined;
@@ -143,12 +142,14 @@ export type DeferredEmbeddedRunLifecycleManager = {
   beginRetryWait: (
     deadlineAtMs: number,
     signal?: AbortSignal,
+    wait?: { rateLimitStopMessage?: string },
   ) => ((completed?: boolean) => void) | undefined;
   handoffToCli: () => DiagnosticEmbeddedRunOwner;
   complete: () => Promise<void>;
 };
 
 export function createDeferredEmbeddedRunLifecycleManager(params: {
+  replyOperation?: ReplyOperation;
   runId: string;
   agentId?: string;
   sessionId: string;
@@ -156,8 +157,13 @@ export function createDeferredEmbeddedRunLifecycleManager(params: {
   sessionFile?: string;
   abortSignal?: AbortSignal;
 }): DeferredEmbeddedRunLifecycleManager {
-  // Recovery projections time the whole logical turn, not the current runtime attempt.
   const startedAtMs = Date.now();
+  const ambient = getCurrentSessionControllerOwner();
+  const operation =
+    params.replyOperation ??
+    (ambient && ambient.key === params.sessionKey && ambient.hasOwnedSessionId(params.sessionId)
+      ? ambient
+      : undefined);
   const controller = new AbortController();
   const signal = params.abortSignal
     ? AbortSignal.any([params.abortSignal, controller.signal])
@@ -182,23 +188,45 @@ export function createDeferredEmbeddedRunLifecycleManager(params: {
         ? createAgentRunRestartAbortError()
         : reason === "superseded"
           ? createAgentRunSupersededAbortError()
-          : createAgentRunDirectAbortError(),
+          : createAgentRunDirectAbortError("interrupt"),
     );
   };
   let cliOwner: EmbeddedAgentQueueHandle | undefined;
+  let cliAttachment: ReturnType<typeof attachActiveEmbeddedRun>;
+  const clearCliOwner = () => {
+    if (cliOwner) {
+      detachActiveEmbeddedRun(
+        params.sessionId,
+        cliOwner,
+        params.sessionKey,
+        params.sessionFile,
+        undefined,
+        cliAttachment,
+      );
+    }
+  };
   return {
     signal,
     abort,
     adopt: replaceOwner,
-    beginRetryWait: (deadlineAtMs, retrySignal) =>
+    beginRetryWait: (deadlineAtMs, retrySignal, wait) =>
       current?.beginRetryWait(
         deadlineAtMs,
         retrySignal ? AbortSignal.any([signal, retrySignal]) : signal,
+        wait,
       ),
     handoffToCli: () => {
-      const diagnosticOwner = createDiagnosticEmbeddedRunOwner(params);
-      // Each handoff gets a fresh owner; retained callbacks from a prior CLI
-      // attempt must not publish progress after replacement or lifecycle rotation.
+      const diagnosticOwner = createDiagnosticEmbeddedRunOwner({
+        ...params,
+        watchdogAttempt: operation
+          ? operation.watchdog.attachAttempt({
+              assertCurrent: () => {
+                signal.throwIfAborted();
+                assertSessionControllerOperation(operation);
+              },
+            })
+          : undefined,
+      });
       cliOwner = {
         kind: "embedded",
         runId: params.runId,
@@ -216,12 +244,13 @@ export function createDeferredEmbeddedRunLifecycleManager(params: {
         cancel: abort,
         abort,
       };
-      setActiveEmbeddedRun(
+      cliAttachment = attachActiveEmbeddedRun(
         params.sessionId,
         cliOwner,
         params.sessionKey,
         params.sessionFile,
         params.agentId,
+        operation,
       );
       replaceOwner();
       return diagnosticOwner;
@@ -233,7 +262,7 @@ export function createDeferredEmbeddedRunLifecycleManager(params: {
         await Promise.all([...discarded, owner?.complete()]);
       } finally {
         if (cliOwner) {
-          clearActiveEmbeddedRun(params.sessionId, cliOwner, params.sessionKey, params.sessionFile);
+          clearCliOwner();
         }
       }
     },
