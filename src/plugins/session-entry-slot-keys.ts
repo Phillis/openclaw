@@ -1,11 +1,6 @@
 import type { SessionEntryWithForkRequesterInput as SessionEntry } from "../config/sessions/session-entry-lineage.js";
 
 const SESSION_ENTRY_RESERVED_SLOT_KEY_LIST = [
-  // fork (session.rotation): per-entry rotation state — reserved so plugin
-  // slots can never collide with the rotation bookkeeping fields.
-  "lastRotationAt",
-  "rotationEpoch",
-  "rotationTurnCount",
   "__proto__",
   "constructor",
   "prototype",

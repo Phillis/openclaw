@@ -40,7 +40,6 @@ import { formatForLog } from "../ws-log.js";
 import { writePreRegisteredChatAbort } from "./chat-abort-authorization.js";
 import { broadcastChatError } from "./chat-broadcast.js";
 import { CHAT_SESSION_BUSY, respondChatSendAdmissionError } from "./chat-send-admission-errors.js";
-import { respondKnownChatSendError } from "./chat-send-known-errors.js";
 import {
   prepareChatSendRetryComparison,
   resolveChatSendRequestConflict,
@@ -225,13 +224,6 @@ export function respondChatSendWorkAdmissionFailure(
     readChatSendDedupeResponse(context.dedupe, clientRunId);
   if (aborted) {
     respond(aborted.ok, aborted.payload, aborted.error, { cached: true, runId: clientRunId });
-    return;
-  }
-  // Fork (session.rotation + known admission errors): a rotation-archived entry is
-  // a mid-queue capture across an epoch boundary, not a user-intended stop. The
-  // known-error contract answers it before the generic refusal shape.
-  const knownErrorOutcome = respondKnownChatSendError(error, respond);
-  if (knownErrorOutcome) {
     return;
   }
   respondChatSendAdmissionError(error, respond, (errorMessage) => {

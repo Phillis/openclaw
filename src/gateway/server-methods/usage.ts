@@ -18,7 +18,6 @@ import {
   loadSessionUsageTimeSeries,
   type UsageCacheStatus,
 } from "../../infra/session-cost-usage.js";
-import { snapshotUsageLedger } from "../../infra/usage-ledger.js";
 import { isIncognitoSessionKey, normalizeAgentId } from "../../routing/session-key.js";
 import { readSessionRowChangeRevision } from "../../sessions/session-row-changes.js";
 import { readSessionTranscriptUpdateVersion } from "../../sessions/transcript-events.js";
@@ -122,12 +121,6 @@ export const usageHandlers: GatewayRequestHandlers = {
       coldRead,
     });
     respond(true, summary, undefined);
-  },
-  "usage.ledger": async ({ respond }) => {
-    // Read-only snapshot of the in-process usage accounting ledger (see
-    // src/infra/usage-ledger.ts). Returning the detached rollup directly keeps
-    // this handler free of file/session I/O.
-    respond(true, snapshotUsageLedger(), undefined);
   },
   "usage.cost": usageCostHandler,
   "sessions.usage": withUsageRequestBudget(async ({ respond, params, context, client }, budget) => {

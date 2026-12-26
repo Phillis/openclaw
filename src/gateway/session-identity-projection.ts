@@ -20,7 +20,6 @@ import { mergeSessionProfileInvolvement } from "../config/sessions/session-invol
 import type {
   InternalSessionEntry as SessionEntry,
   SessionProfileInvolvement,
-  SessionRotationArchiveActor,
 } from "../config/sessions/types.js";
 import type { OpenClawConfig } from "../config/types.openclaw.js";
 import { normalizeAgentId } from "../routing/session-key.js";
@@ -212,17 +211,12 @@ export function projectSessionProfileInvolvements(
 }
 
 export function projectSessionActor(
-  actor: SessionActor | SessionRotationArchiveActor | undefined,
+  actor: SessionActor | undefined,
   profiles: Map<string, SessionActorProfileIdentity | undefined> = new Map(),
   cfg?: OpenClawConfig,
   profileProvenance = true,
 ): SessionCreatedActor | undefined {
   if (!actor) {
-    return undefined;
-  }
-  // Fork (session-rotation ceiling): a rotation actor is internal routing
-  // state, never a user-facing archive actor — project it absent.
-  if (actor.type === "rotation") {
     return undefined;
   }
   const id = normalizeOptionalString(actor.id);

@@ -227,12 +227,6 @@ export interface QuotaSuspension {
 export type { SessionGoalStatus } from "../../../packages/gateway-protocol/src/schema/sessions-goal.js";
 export type SessionGoal = PublicSessionGoal & { budgetWindow?: number };
 
-/** Actor marking a session archived by the admission-path session rotation. */
-export type SessionRotationArchiveActor = {
-  type: "rotation";
-  id?: string;
-};
-
 type SessionEntryCore = SessionEntryProvenance &
   Pick<SessionRow, "permissionMode" | "sandboxMode" | "nativeRuntimeConsent" | "sessionRoot"> & {
     fullAccessConsentSessionId?: string;
@@ -270,12 +264,7 @@ type SessionEntryCore = SessionEntryProvenance &
     lifecycleRevision?: string;
     providerReview?: import("./provider-review.types.js").SessionProviderReview;
     archivedAt?: number;
-    /**
-     * Actor that archived the session (human/agent/system for operator/engine
-     * archives, or type "rotation" for the admission-path rotation). Cleared
-     * when the session is restored.
-     */
-    archivedBy?: SessionActor | SessionRotationArchiveActor;
+    archivedBy?: SessionActor;
     archiveReason?: SessionEntryArchiveReason;
     pinnedAt?: number;
     sidebarRoot?: boolean;
@@ -346,15 +335,6 @@ type SessionEntryCore = SessionEntryProvenance &
     usageFamilyKey?: string;
     usageFamilySessionIds?: string[];
     lastInteractionAt?: number;
-    /**
-     * Active rotation epoch of a rotated peer session (`base`=0, `base:r1`=1, ...).
-     * Written by the core admission-triggered rotation; absent for non-rotated sessions.
-     */
-    rotationEpoch?: number;
-    /** Turns served within the current rotation epoch (admission-bumped). */
-    rotationTurnCount?: number;
-    /** Timestamp (ms) when the session rotated to the next epoch key. */
-    lastRotationAt?: number;
     startedAt?: number;
     endedAt?: number;
     runtimeMs?: number;

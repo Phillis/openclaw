@@ -8,12 +8,7 @@ import type { QueueMode } from "../../packages/gateway-protocol/src/schema/logs-
 import type { SessionObserverDigest } from "../../packages/gateway-protocol/src/schema/sessions.js";
 import type { SessionsPatchResult as ProtocolSessionsPatchResult } from "../../packages/gateway-protocol/src/sessions-patch-result.js";
 import type { SessionPreviewItem } from "../config/sessions/session-history-read.types.js";
-import type {
-  SessionEntry,
-  SessionGoal,
-  SessionOrigin,
-  SessionRotationArchiveActor,
-} from "../config/sessions/types.js";
+import type { SessionEntry, SessionGoal, SessionOrigin } from "../config/sessions/types.js";
 import type { ModelSelectionScope } from "../config/types.agent-defaults.js";
 import type { PluginSessionExtensionProjection } from "../plugins/host-hooks.js";
 import type { FastModeSource } from "../shared/fast-mode.js";
@@ -53,7 +48,7 @@ export type GatewaySessionRow = Omit<SessionRow, "archivedBy" | "updatedAt" | "w
   space?: string;
   origin?: Omit<SessionOrigin, "avatar">;
   updatedAt: number | null;
-  archivedBy?: Exclude<SessionEntry["archivedBy"], SessionRotationArchiveActor>;
+  archivedBy?: SessionEntry["archivedBy"];
   agentStatus?: SessionEntry["agentStatus"];
   observerDigest?: Pick<
     SessionObserverDigest,
