@@ -28,6 +28,14 @@ const excluded =
 const testSuites = new Set(["src/gateway/server.auth.default-token.suite.ts"]);
 const reviewed = new Map([
   [
+    "src/sessions/loop-governor.ts",
+    {
+      tier: "T2",
+      evidence:
+        "Fork patch (agents.loopGovernor, default off). Per-agent hourly non-interactive turn budget counts live in the shared state DB so they survive restarts; the admission check runs synchronously on the session-turn admission path before any worker hop, and the read-modify-write must be atomic against concurrent admissions. No worker round-trip is available at this point in the lifecycle.",
+    },
+  ],
+  [
     "src/config/sessions/session-creation-receipts.ts",
     {
       tier: "T3",

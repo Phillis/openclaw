@@ -4,6 +4,7 @@ import {
   upsertSessionEntryCore,
 } from "../config/sessions/session-accessor.js";
 import type { SessionAccessScope } from "../config/sessions/session-accessor.types.js";
+import { runExclusiveSessionStoreWrite } from "../config/sessions/store-writer.js";
 import type { SessionEntry } from "../config/sessions/types.js";
 import { createSubsystemLogger } from "../logging/subsystem.js";
 // Core admission-path session rotation + context ceiling.
@@ -20,7 +21,6 @@ import { createSubsystemLogger } from "../logging/subsystem.js";
 // channel-agnostic and does not touch the plugins.
 import { parseAgentSessionKey } from "../routing/session-key.js";
 import { isCronSessionKey, isSubagentSessionKey } from "./session-key-utils.js";
-import { runExclusiveSessionStoreWrite } from "../config/sessions/store-writer.js";
 
 /**
  * Rotation settings shape. The config owner is the `session.rotation` object in

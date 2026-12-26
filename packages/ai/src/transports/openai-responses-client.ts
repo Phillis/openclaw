@@ -85,6 +85,7 @@ import { hasOnlyResponsesFunctionTools } from "./openai-responses-stream-errors.
 import { processResponsesStream } from "./openai-responses-stream-internal.js";
 import { observeResponsesStream } from "./openai-responses-stream-observer-internal.js";
 import { RESPONSES_BOOKKEEPING_TIMEOUT_MS } from "./openai-responses-stream-slots-internal.js";
+import { unwrapOpenAIResponsesTransportOpenError } from "./openai-responses-transport-health.js";
 import {
   combineWebSocketTimeoutSignal,
   resolveNativeOpenAIResponsesWebSocketMode,
@@ -118,7 +119,6 @@ import {
   transportAbortError,
 } from "./transport-stream-shared.js";
 import { redactIdentifier } from "./transport-utils.js";
-import { unwrapOpenAIResponsesTransportOpenError } from "./openai-responses-transport-health.js";
 
 type ResponsesStreamParams = Parameters<typeof createResponsesStreamWithRecovery>[0] & {
   requestOptions: ReturnType<typeof buildOpenAISdkRequestOptions>;
@@ -673,20 +673,21 @@ function createResponsesTransportExecutor(config: {
         // Fork: unwrap a breaker-open failure so the fallback layer sees the typed
         // identity (not a generic connection error wrapped by the SDK).
         const transportError = unwrapOpenAIResponsesTransportOpenError(error) ?? error;
+        let effectiveError = error;
         if (transportError !== error) {
           log.warn(
             `[responses] circuit breaker open: provider=${model.provider} api=${model.api} ` +
               `model=${model.id} (fail-fast, not dispatching to avoid hammering 429)`,
           );
-          error = transportError;
+          effectiveError = transportError;
         }
         failTransportStream({
           stream,
           output,
           signal: options?.signal,
-          error,
+          error: effectiveError,
           diagnostic: observeResponsesTransportFailure({
-            error,
+            error: effectiveError,
             model,
             output,
             signal: options?.signal,

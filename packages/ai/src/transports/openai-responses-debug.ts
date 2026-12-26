@@ -267,7 +267,9 @@ export class ResponsesStreamFailure extends Error {
   }
 }
 
-export function logResponsesFailedNoDetails(observation: ResponsesFailedNoDetailsObservation): void {
+export function logResponsesFailedNoDetails(
+  observation: ResponsesFailedNoDetailsObservation,
+): void {
   const requestIds = observation.requestIdHashes.join(",");
   const metadataKeys = observation.metadataKeys.join(",");
   log.warn(

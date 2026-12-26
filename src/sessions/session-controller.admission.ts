@@ -1,4 +1,6 @@
 import { runOutsideRetiredAsyncWorkScope } from "../shared/async-work-scope.js";
+// Fork (agents.loopGovernor, default off): hourly non-interactive turn budget admission.
+import { checkLoopGovernorAdmission } from "./loop-governor.js";
 import type {
   ReplyOperation,
   SessionControllerSourceAdapter,
@@ -21,8 +23,6 @@ import {
   type SessionControllerInput,
 } from "./session-controller.mailbox.js";
 import { createReplyOperation } from "./session-controller.operation.js";
-// Fork (agents.loopGovernor, default off): hourly non-interactive turn budget admission.
-import { checkLoopGovernorAdmission } from "./loop-governor.js";
 import { runWithSessionControllerCleanup } from "./session-controller.owner-context.js";
 import {
   assertSessionControllerOperation,
